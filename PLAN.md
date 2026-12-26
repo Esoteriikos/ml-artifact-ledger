@@ -26,6 +26,12 @@ From the roadmap in `Github_Updates/github-roadmap.md`. Standards in `Github_Upd
 - **Needs:** no GPU. Builds on your `schema-compiler` ideas (schema-aware config handling) without reusing the repo.
 - **Risk:** crowded space. The library must win on the three things above (one ledger, semantic diff, verify), or it becomes another DVC. Decide at level 2 whether to continue.
 
+## Status
+
+- Level 1 (works): done 2026-12-25. `init`, `snapshot`, `log`, `show`, `diff`, `checkout`, `uses`, `history`, `status`; Python API; structural config diff; quickstart; CI on Linux and Windows.
+- Level 2 (measured): in progress. Content-defined chunking and lineage queries are in. Running: 1 GiB chunking measurement and the DVC / git-lfs comparison (`results/`).
+- Level 3, 4: not started.
+
 ## Decisions
 
 - **2026-12-25, config diff moved from level 2 to level 1.** The structural YAML/JSON/TOML diff is small (one module, no dependencies beyond PyYAML) and the quickstart is not convincing without it: file-level "config changed" is what DVC already gives. Level 2 keeps the harder config pieces (renamed key vs changed value, defaults filled in).

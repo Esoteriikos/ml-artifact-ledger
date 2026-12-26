@@ -2,11 +2,6 @@
 
 A Python library and CLI that records data, model weights, config, code commit and environment as one content-addressed snapshot, so that given a model file you can get back every input that produced it and see exactly what changed since the last one.
 
-**Status:** Level 1 of 4 (works), 2026-12-25. System D in the project roadmap.
-
-What runs: `ledger init`, `snapshot`, `log`, `show`, `diff`, `checkout`, `uses`, `status`, and the same as a Python API. Config diffs are structural for YAML, JSON and TOML. Everything is local and offline.
-What does not run yet: content-defined chunking (a changed large file is stored whole again), `verify`, remote stores, garbage collection. See `PLAN.md` for the levels.
-
 ## Quickstart
 
 ```
@@ -14,7 +9,7 @@ git clone https://github.com/Esoteriikos/ml-artifact-ledger && cd ml-artifact-le
 uv run --group examples python examples/quickstart.py
 ```
 
-The script trains a small random forest on scikit-learn's bundled digits data, snapshots data + model + config, changes one config key, retrains, snapshots again, diffs, and checks the first snapshot back out. It takes a few seconds and needs no network. Output from a run on 2026-12-25 (commit `e76f580`):
+The script trains a small random forest on scikit-learn's bundled digits data, snapshots data + model + config, changes one config key, retrains, snapshots again, diffs, and checks the first snapshot back out. It takes a few seconds and needs no network. Output from a run at commit `e76f580`:
 
 ```
 trained baseline: test accuracy 0.876
@@ -83,19 +78,42 @@ What a snapshot records: SHA-256 of every file under each axis, the axis root, g
 
 ## Results
 
-No measured numbers yet. Level 2 compares snapshot time and storage growth against DVC and git-lfs on the same repository, and measures chunked storage on a 1 GB file with a 1% change; results will land in `results/` with the commands that produced them. The quickstart time above is one run on a laptop, not a benchmark.
+Every row comes from a JSON file in `results/` written by the script named in its command. Hardware and versions are recorded in the same file.
 
-Test count at this commit: 40 (`uv run pytest`). CI runs ruff and pytest on Linux and Windows, Python 3.12 and 3.13.
+### Storage growth after a small change to a large file
+
+Command: `uv run python results/chunking_bench.py --size-mib 1024` (writes `results/chunking.json`). Data: a 1 GiB file of random bytes.
+
+| Change to the file | Baseline: whole-file store | This project: chunked store | Hardware | Commit |
+|---|---|---|---|---|
+| 1% contiguous block rewritten | | | | |
+| 1% appended | | | | |
+| 1 KiB inserted at the front | | | | |
+| 100 single bytes changed at random | | | | |
+| 1000 single bytes changed at random | | | | |
+
+### Snapshot time and storage against DVC and git-lfs
+
+Command: `uv run python results/compare_bench.py --size-mib 1024` (writes `results/compare.json`). Data: one 1 GiB random file, 200 random files of 16 KiB, one YAML config; the change is a 1% block of the large file, one small file and one config key.
+
+| Step | DVC | git-lfs | This project | Hardware | Commit |
+|---|---|---|---|---|---|
+| First record, seconds | | | | | |
+| Record again, nothing changed, seconds | | | | | |
+| Record after the change, seconds | | | | | |
+| Store size after first record | | | | | |
+| Store growth after the change | | | | | |
+| Restore the first version, seconds | | | | | |
 
 ## Design
 
-**The hard problem** (level 3) is making `verify` honest: training is rarely bit-reproducible, so "rebuilt successfully" has to be defined per artifact type with a tolerance, and the ledger must record enough (seeds, library versions, hardware) for that judgement to mean something. Level 1 lays the groundwork by recording the environment with every snapshot, not as a separate run.
+**The hard problem** is making `verify` mean something: training is rarely bit-reproducible, so "rebuilt successfully" has to be defined per artifact type with a tolerance, and the ledger must record enough (seeds, library versions, hardware) for that judgement to mean something. The groundwork is recording the environment with every snapshot, not as a separate run.
 
-Choices made at level 1:
+Choices made:
 
 - **One snapshot across axes.** A snapshot id is the SHA-256 of its manifest: axis hashes, parent id, time, tags and environment. DVC, MLflow and git each hold one axis; here the link between data, weights, config and code is the record itself, not a spreadsheet.
 - **Config diff as trees, not text.** Files are parsed (YAML, JSON, TOML) and flattened to key paths. Reordering and comments produce nothing; `3` vs `"3"` vs `3.0` vs `true` are reported as type changes. Rejected: `difflib` on the text, which is what `git diff` gives and what hides a planted change in a reformatted file.
-- **Whole-file SHA-256 into `.ledger/objects/`**, written through a temp file and rename so an interrupted snapshot cannot leave a corrupt object under a valid name. Rejected for now: BLAKE3 (a native dependency for a speed gain that does not matter until chunking) and compression (hides the storage numbers level 2 needs to measure).
+- **SHA-256 objects in `.ledger/objects/`**, written through a temp file and rename so an interrupted snapshot cannot leave a corrupt object under a valid name. Files of 8 MiB and up are cut into content-defined chunks (about 1 MiB, found by a multiplicative hash of a sliding 8-byte window, vectorised with numpy at over 100 MiB/s); a file's identity stays its whole-file hash, and a `chunks` table holds the recipe. Rejected: BLAKE3 (a native dependency for little gain) and compression (it would blur the storage measurements).
 - **SQLite, one file, no server.** Snapshots, per-axis roots and per-file entries with hash indexes, so "which snapshots used this hash" is a lookup, not a scan.
 - **Checkout never deletes.** Files that differ from the snapshot are refused unless `--force`; files the snapshot does not know about are listed as `extra` and left alone. Restoring elsewhere (`--into`) is always safe.
 - **Packages from `importlib.metadata`**, not a `pip freeze` subprocess: works the same under uv, conda and venv, and takes milliseconds.
@@ -103,14 +121,14 @@ Choices made at level 1:
 ## Limits
 
 - One path per axis (a file or a directory). Several data files go in a directory.
-- Whole-file storage: a 1-byte change in a 1 GB file stores another 1 GB. Content-defined chunking is level 2.
-- Local disk only. No S3, no sharing between machines, no garbage collection yet.
-- `verify` does not exist yet; a snapshot records inputs, it does not prove the model can be rebuilt from them.
+- Local disk only. No S3, no sharing between machines, no garbage collection.
+- A snapshot records inputs; it does not rebuild the model or check that it can be rebuilt.
 - The environment recorded is that of the Python process calling `snapshot`. If training ran elsewhere (another venv, a container), that is not what gets recorded.
 - File permissions and symlinks are not recorded; symlinked files are stored as their content.
 - Tags are labels, not unique names. `ledger diff tag` picks the newest snapshot with that tag.
 - Paths must be inside the directory holding `.ledger/`.
-- Not compared with DVC or git-lfs yet, so no claim about speed or size.
+- Chunking helps when a change is local (a block rewritten, bytes appended or inserted). Many small edits spread across a large file touch most chunks and store most of the file again.
+- Files under 8 MiB are stored whole; a changed small file costs its full size.
 
 ## Resume names
 
