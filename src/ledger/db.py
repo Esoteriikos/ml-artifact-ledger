@@ -11,6 +11,7 @@ from pathlib import Path
 from ledger.models import AxisRecord, Entry, Environment, Run, Snapshot
 
 SCHEMA_VERSION = 3
+MIN_PREFIX = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -245,29 +246,31 @@ class LedgerDB:
     # ----- read ------------------------------------------------------------
 
     def resolve(self, ref: str) -> str:
-        """Turn a full id, a unique prefix, a tag, or HEAD into a full id."""
+        """Turn HEAD, a tag, a full id or a unique start of one into a full id."""
         if ref.upper() == "HEAD":
             head = self.head()
             if head is None:
                 raise UnknownId("the ledger has no snapshots yet; run `ledger snapshot`")
             return head
-        rows = self.conn.execute(
-            "SELECT id FROM snapshots WHERE id LIKE ? ORDER BY created_at", (ref + "%",)
-        ).fetchall()
-        if len(rows) == 1:
-            return rows[0]["id"]
-        if len(rows) > 1:
-            raise AmbiguousId(
-                f"{ref!r} matches {len(rows)} snapshots; give more characters of the id"
-            )
+        # Tags come before prefixes: a tag such as "beta1" or "2024" is also a valid start
+        # of an id, and picking a random snapshot for it would be silent and wrong.
         tagged = self.conn.execute(
             "SELECT snapshots.id FROM snapshots, json_each(snapshots.tags) "
-            "WHERE json_each.value = ? "
-            "ORDER BY created_at DESC",
+            "WHERE json_each.value = ? ORDER BY created_at DESC, snapshots.rowid DESC LIMIT 1",
             (ref,),
-        ).fetchall()
+        ).fetchone()
         if tagged:
-            return tagged[0]["id"]
+            return tagged["id"]
+        if len(ref) >= MIN_PREFIX and set(ref) <= set("0123456789abcdef"):
+            rows = self.conn.execute(
+                "SELECT id FROM snapshots WHERE id LIKE ? LIMIT 2", (ref + "%",)
+            ).fetchall()
+            if len(rows) == 1:
+                return rows[0]["id"]
+            if rows:
+                raise AmbiguousId(
+                    f"{ref!r} matches several snapshots; give more characters of the id"
+                )
         raise UnknownId(f"no snapshot with id or tag {ref!r}; run `ledger log` to list them")
 
     def get(self, ref: str) -> Snapshot:

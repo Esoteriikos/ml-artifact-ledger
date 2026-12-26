@@ -42,17 +42,27 @@ def test_resolve_prefix_tag_and_head(tmp_path: Path) -> None:
     with LedgerDB(tmp_path / "ledger.db") as db:
         a = _snap("1" + "a" * 63, tags=["baseline"])
         b = _snap("2" + "a" * 63, parent=a.id)
-        db.insert(a, [])
-        db.insert(b, [])
-        assert db.resolve("1a") == a.id
+        c = _snap("2" + "a" * 62 + "b", parent=b.id)
+        for snap in (a, b, c):
+            db.insert(snap, [])
+        assert db.resolve("1aaa") == a.id
+        assert db.resolve(b.id) == b.id
         assert db.resolve("baseline") == a.id
-        assert db.resolve("HEAD") == b.id
-        with pytest.raises(UnknownId):
-            db.resolve("zzz")
+        assert db.resolve("HEAD") == c.id
         with pytest.raises(AmbiguousId):
-            # both ids share no prefix, but a tag can collide: add a second tagged
-            db.insert(_snap("3" + "a" * 63, tags=["baseline"]), [])
-            db.resolve("")  # empty prefix matches everything
+            db.resolve("2aaa")
+        for unknown in ("zzz", "", "1", "%", "1a%a", "beef"):
+            with pytest.raises(UnknownId):
+                db.resolve(unknown)
+
+
+def test_tag_wins_over_an_id_that_starts_the_same(tmp_path: Path) -> None:
+    with LedgerDB(tmp_path / "ledger.db") as db:
+        tagged, other = _snap("1" + "a" * 63, tags=["2aaa"]), _snap("2" + "a" * 63)
+        db.insert(tagged, [])
+        db.insert(other, [])
+        assert db.resolve("2aaa") == tagged.id
+        assert db.resolve("2aaaa") == other.id
 
 
 def test_list_is_newest_first(tmp_path: Path) -> None:
