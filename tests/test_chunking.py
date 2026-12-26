@@ -135,3 +135,17 @@ def test_unchanged_large_file_is_not_rechunked(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(chunking, "iter_chunks", lambda fh: calls.append(1) or iter(()))
     led.snapshot(data="data.bin")
     assert calls == []
+
+
+def test_missing_chunk_is_reported_and_target_kept(tmp_path: Path) -> None:
+    f = tmp_path / "data.bin"
+    f.write_bytes(_random_bytes(20 * MIB, 21))
+    led = Ledger.init(tmp_path)
+    sid = led.snapshot(data=f)
+    recipe = led.db.recipe(led.entries(sid)[0].hash)
+    assert len(recipe) > 8  # more than one read-ahead window
+    led.store.path_for(recipe[-1][0]).unlink()
+    f.write_bytes(b"work in progress")
+    with pytest.raises(KeyError, match="not in the store"):
+        led.checkout(sid, force=True)
+    assert f.read_bytes() == b"work in progress"
