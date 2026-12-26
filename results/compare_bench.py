@@ -140,6 +140,14 @@ class Tool:
 
 
 def timed(fn, *args) -> float:
+    """Seconds for one step, started with nothing left to write from the step before.
+
+    The files are also given time to age. DVC, git and ledger all read a file again if it
+    was written moments before it was recorded, as its timestamp proves nothing then.
+    """
+    time.sleep(3)
+    if hasattr(os, "sync"):
+        os.sync()
     start = time.perf_counter()
     fn(*args)
     return round(time.perf_counter() - start, 2)
