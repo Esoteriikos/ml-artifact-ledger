@@ -1,0 +1,71 @@
+{
+  "date": "2026-12-26",
+  "commit": "ec0e87c",
+  "ledger": "0.1.0",
+  "python": "3.13.18",
+  "numpy": "2.5.5",
+  "os": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+  "cpu": "x86_64",
+  "data": "random bytes from numpy default_rng",
+  "chunk_min": 262144,
+  "chunk_avg_bits": 20,
+  "chunk_max": 4194304,
+  "command": "python results/chunking_bench.py --size-mib 1024",
+  "base": {
+    "file_bytes": 1073741824,
+    "chunks": 827,
+    "whole": 1073741824
+  },
+  "cases": [
+    {
+      "change": "1% contiguous block rewritten",
+      "file_bytes": 1073741824,
+      "whole_file_growth_bytes": 1073741824,
+      "chunked_growth_bytes": 13862404,
+      "chunked_growth_pct": 1.29,
+      "chunks_in_file": 832,
+      "new_chunks": 14,
+      "both_versions_restored_by_hash": true
+    },
+    {
+      "change": "1% appended",
+      "file_bytes": 1084479242,
+      "whole_file_growth_bytes": 1084479242,
+      "chunked_growth_bytes": 11112905,
+      "chunked_growth_pct": 1.03,
+      "chunks_in_file": 837,
+      "new_chunks": 11,
+      "both_versions_restored_by_hash": true
+    },
+    {
+      "change": "1 KiB inserted at the front",
+      "file_bytes": 1073742848,
+      "whole_file_growth_bytes": 1073742848,
+      "chunked_growth_bytes": 857309,
+      "chunked_growth_pct": 0.08,
+      "chunks_in_file": 827,
+      "new_chunks": 1,
+      "both_versions_restored_by_hash": true
+    },
+    {
+      "change": "100 single bytes changed at random",
+      "file_bytes": 1073741824,
+      "whole_file_growth_bytes": 1073741824,
+      "chunked_growth_bytes": 180783037,
+      "chunked_growth_pct": 16.84,
+      "chunks_in_file": 827,
+      "new_chunks": 89,
+      "both_versions_restored_by_hash": true
+    },
+    {
+      "change": "1000 single bytes changed at random",
+      "file_bytes": 1073741824,
+      "whole_file_growth_bytes": 1073741824,
+      "chunked_growth_bytes": 803548954,
+      "chunked_growth_pct": 74.84,
+      "chunks_in_file": 827,
+      "new_chunks": 494,
+      "both_versions_restored_by_hash": true
+    }
+  ]
+}

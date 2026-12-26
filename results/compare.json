@@ -1,0 +1,134 @@
+{
+  "date": "2026-12-26",
+  "versions": {
+    "ledger": "0.1.0 (ec0e87c)",
+    "dvc": "3.68.0",
+    "git-lfs": "git-lfs/3.8.1 (GitHub; linux amd64; go 1.27.3)",
+    "git": "git version 2.56.1",
+    "python": "3.13.18"
+  },
+  "os": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+  "cpu": "x86_64",
+  "note": "GitHub Actions ubuntu-latest runner",
+  "content": "1024 MiB random file, 200 x 16 KiB random, config.yaml",
+  "change": "1% block of the large file, one small file, one config key",
+  "command": "python results/compare_bench.py --size-mib 1024 --repeats 3 --note GitHub Actions ubuntu-latest runner",
+  "median": {
+    "ledger": {
+      "first_s": 6.64,
+      "unchanged_s": 1.27,
+      "changed_s": 6.25,
+      "restore_s": 4.52,
+      "stored_first_bytes": 1077407761,
+      "growth_bytes": 14231062,
+      "all_restored_by_hash": true
+    },
+    "dvc": {
+      "first_s": 4.17,
+      "unchanged_s": 0.52,
+      "changed_s": 4.96,
+      "restore_s": 1.55,
+      "stored_first_bytes": 1077033308,
+      "growth_bytes": 1073772893,
+      "all_restored_by_hash": true
+    },
+    "git-lfs": {
+      "first_s": 2.3,
+      "unchanged_s": 0.03,
+      "changed_s": 2.41,
+      "restore_s": 2.43,
+      "stored_first_bytes": 1077048856,
+      "growth_bytes": 1073763745,
+      "all_restored_by_hash": true
+    }
+  },
+  "samples": {
+    "ledger": [
+      {
+        "first_s": 6.34,
+        "stored_first_bytes": 1077407761,
+        "unchanged_s": 1.29,
+        "changed_s": 6.21,
+        "growth_bytes": 14226966,
+        "restore_s": 4.42,
+        "restored_by_hash": true
+      },
+      {
+        "first_s": 6.64,
+        "stored_first_bytes": 1077407761,
+        "unchanged_s": 1.26,
+        "changed_s": 6.25,
+        "growth_bytes": 14222870,
+        "restore_s": 4.52,
+        "restored_by_hash": true
+      },
+      {
+        "first_s": 6.8,
+        "stored_first_bytes": 1077407761,
+        "unchanged_s": 1.27,
+        "changed_s": 6.3,
+        "growth_bytes": 14231062,
+        "restore_s": 4.63,
+        "restored_by_hash": true
+      }
+    ],
+    "dvc": [
+      {
+        "first_s": 4.28,
+        "stored_first_bytes": 1077033308,
+        "unchanged_s": 0.52,
+        "changed_s": 4.96,
+        "growth_bytes": 1073772893,
+        "restore_s": 1.55,
+        "restored_by_hash": true
+      },
+      {
+        "first_s": 4.17,
+        "stored_first_bytes": 1077033308,
+        "unchanged_s": 0.58,
+        "changed_s": 6.08,
+        "growth_bytes": 1073772893,
+        "restore_s": 1.49,
+        "restored_by_hash": true
+      },
+      {
+        "first_s": 3.61,
+        "stored_first_bytes": 1077033308,
+        "unchanged_s": 0.51,
+        "changed_s": 4.52,
+        "growth_bytes": 1073772893,
+        "restore_s": 2.74,
+        "restored_by_hash": true
+      }
+    ],
+    "git-lfs": [
+      {
+        "first_s": 2.31,
+        "stored_first_bytes": 1077048857,
+        "unchanged_s": 0.03,
+        "changed_s": 2.72,
+        "growth_bytes": 1073763745,
+        "restore_s": 2.23,
+        "restored_by_hash": true
+      },
+      {
+        "first_s": 2.3,
+        "stored_first_bytes": 1077048857,
+        "unchanged_s": 0.03,
+        "changed_s": 2.41,
+        "growth_bytes": 1073763744,
+        "restore_s": 2.5,
+        "restored_by_hash": true
+      },
+      {
+        "first_s": 2.29,
+        "stored_first_bytes": 1077048856,
+        "unchanged_s": 0.03,
+        "changed_s": 2.31,
+        "growth_bytes": 1073763745,
+        "restore_s": 2.43,
+        "restored_by_hash": true
+      }
+    ]
+  }
+}
