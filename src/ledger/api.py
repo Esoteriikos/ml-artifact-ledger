@@ -11,10 +11,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ledger import configdiff, environment
+from ledger import chunking, configdiff, environment
 from ledger.db import LedgerDB
 from ledger.models import AXES, AxisRecord, Entry, Snapshot
-from ledger.store import ObjectStore
+from ledger.store import ObjectStore, hash_file
 
 LEDGER_DIR = ".ledger"
 _SKIP_DIRS = {".ledger", ".git", "__pycache__"}
@@ -114,7 +114,7 @@ class Ledger:
         for axis, raw in given.items():
             rel_root, kind, axis_entries = self._collect(axis, Path(raw))
             for e in axis_entries:
-                self.store.put_file(self.root / e.path)
+                self._store_file(self.root / e.path, e.hash, e.size)
             entries.extend(axis_entries)
             axes[axis] = AxisRecord(
                 axis=axis,
@@ -173,14 +173,62 @@ class Ledger:
         return rel_root, "dir", entries
 
     def _entry(self, axis: str, abs_file: Path) -> Entry:
-        from ledger.store import hash_file
-
         return Entry(
             axis=axis,
             path=abs_file.relative_to(self.root).as_posix(),
             hash=hash_file(abs_file),
             size=abs_file.stat().st_size,
         )
+
+    # ----- object storage --------------------------------------------------
+
+    def _store_file(self, abs_file: Path, digest: str, size: int) -> None:
+        """Store a file whole, or as content-defined chunks when it is large.
+
+        ``digest`` is the whole-file hash already computed by ``_entry``; a file
+        whose object or chunk recipe is already present is not read again.
+        """
+        if self.store.has(digest) or self.db.has_recipe(digest):
+            return
+        if size < chunking.CHUNK_THRESHOLD:
+            self.store.put_file(abs_file)
+            return
+        recipe: list[tuple[str, int]] = []
+        with open(abs_file, "rb") as fh:
+            for _offset, data in chunking.iter_chunks(fh):
+                stored = self.store.put_bytes(data)
+                recipe.append((stored.hash, stored.size))
+        self.db.put_recipe(digest, recipe)
+
+    def _restore_file(self, digest: str, target: Path) -> None:
+        if self.store.has(digest):
+            self.store.get_to(digest, target)
+            return
+        recipe = self.db.recipe(digest)
+        if not recipe:
+            raise LedgerError(
+                f"object {digest[:12]} is missing from {self.store.root} and has no chunk "
+                "recipe; the store may have been deleted or copied without .ledger/ledger.db"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".ledger-tmp")
+        with open(tmp, "wb") as out:
+            for chunk_hash, _size in recipe:
+                with self.store.open(chunk_hash) as src:
+                    out.write(src.read())
+        os.replace(tmp, target)
+
+    def read_bytes(self, digest: str) -> bytes:
+        """Content of a stored file, whole or reassembled from chunks."""
+        if self.store.has(digest):
+            return self.store.get_bytes(digest)
+        recipe = self.db.recipe(digest)
+        if not recipe:
+            raise KeyError(f"object {digest[:12]} is not in the store")
+        return b"".join(self.store.get_bytes(h) for h, _ in recipe)
+
+    def storage_bytes(self) -> int:
+        return self.store.stats()["bytes"]
 
     # ----- read ------------------------------------------------------------
 
@@ -260,8 +308,8 @@ class Ledger:
                 continue
             try:
                 changes = configdiff.diff_config_text(
-                    self.store.get_bytes(c["a"]["hash"]),
-                    self.store.get_bytes(c["b"]["hash"]),
+                    self.read_bytes(c["a"]["hash"]),
+                    self.read_bytes(c["b"]["hash"]),
                     suffix,
                     file=path,
                 )
@@ -287,8 +335,6 @@ class Ledger:
         are never overwritten unless ``force`` is set. Files on disk that the
         snapshot does not contain are left alone and listed in ``extra``.
         """
-        from ledger.store import hash_file
-
         snap = self.db.get(ref)
         dest = Path(into).resolve() if into else self.root
         wanted = set(axes) if axes else set(AXES)
@@ -316,7 +362,7 @@ class Ledger:
             if same:
                 report.unchanged.append(e.path)
                 continue
-            self.store.get_to(e.hash, target)
+            self._restore_file(e.hash, target)
             report.restored.append(e.path)
 
         snapshot_paths = {e.path for e in entries}

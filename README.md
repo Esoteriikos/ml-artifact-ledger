@@ -73,7 +73,7 @@ import ledger
 ledger.init(".")
 first = ledger.snapshot(data="data", model="model.pt", config="train.yaml", tags=["v1"])
 second = ledger.snapshot(data="data", model="model.pt", config="train.yaml")
-d = ledger.diff(first, second)         # dict: per axis added/removed/changed_files, config keys, env
+d = ledger.diff(first, second)  # dict: per axis added/removed/changed_files, config keys, env
 ledger.checkout(first, into="restore")
 for snap in ledger.log():
     print(snap.short_id, snap.created_at, snap.tags, snap.environment.git_commit)

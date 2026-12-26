@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ledger.models import AxisRecord, Entry, Environment, Snapshot
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -51,6 +51,14 @@ CREATE TABLE IF NOT EXISTS entries (
     PRIMARY KEY (snapshot_id, axis, path)
 );
 CREATE INDEX IF NOT EXISTS entries_hash ON entries(hash);
+CREATE TABLE IF NOT EXISTS chunks (
+    file_hash  TEXT NOT NULL,
+    idx        INTEGER NOT NULL,
+    chunk_hash TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    PRIMARY KEY (file_hash, idx)
+);
+CREATE INDEX IF NOT EXISTS chunks_chunk ON chunks(chunk_hash);
 """
 
 
@@ -133,6 +141,30 @@ class LedgerDB:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (snap.id,),
             )
+
+    # ----- chunk recipes ---------------------------------------------------
+
+    def has_recipe(self, file_hash: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM chunks WHERE file_hash = ? LIMIT 1", (file_hash,)
+        ).fetchone()
+        return row is not None
+
+    def put_recipe(self, file_hash: str, chunks: list[tuple[str, int]]) -> None:
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO chunks VALUES (?,?,?,?)",
+                [(file_hash, i, h, size) for i, (h, size) in enumerate(chunks)],
+            )
+
+    def recipe(self, file_hash: str) -> list[tuple[str, int]]:
+        rows = self.conn.execute(
+            "SELECT chunk_hash, size FROM chunks WHERE file_hash = ? ORDER BY idx", (file_hash,)
+        ).fetchall()
+        return [(r["chunk_hash"], r["size"]) for r in rows]
+
+    def chunk_count(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
 
     # ----- read ------------------------------------------------------------
 
