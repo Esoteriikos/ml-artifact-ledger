@@ -1,6 +1,6 @@
 # ml-artifact-ledger
 
-A Python library and CLI that records data, model weights, config, code commit and environment as one content-addressed snapshot, so that given a model file you can get back every input that produced it and see exactly what changed since the last one.
+A Python library and CLI that records data, model weights, config, code and environment as one content-addressed snapshot, so that given a model file you can get back every input that produced it, see exactly what changed since the last one, and prove it can be rebuilt.
 
 ## Quickstart
 
@@ -9,114 +9,171 @@ git clone https://github.com/Esoteriikos/ml-artifact-ledger && cd ml-artifact-le
 uv run --group examples python examples/quickstart.py
 ```
 
-The script trains a small random forest on scikit-learn's bundled digits data, snapshots data + model + config, changes one config key, retrains, snapshots again, diffs, and checks the first snapshot back out. It takes a few seconds once the packages are installed. CI runs the same command on every push. Its output there:
+It trains a random forest on handwritten digits twice with one setting changed, then rebuilds the first model from its record. [examples/quickstart.py](examples/quickstart.py) and the training script are 98 lines together, and CI runs them on every push. With `--container` the rebuilds happen in Docker. The main steps, with their output there:
 
 ```
-trained baseline: test accuracy 0.876
-snapshot fae4bf980e8d (baseline)
-
-trained deeper: test accuracy 0.964
-snapshot 1bccc101d8e7 (deeper)
-
-$ ledger log
-1bccc101d8e7  2026-12-26T09:21:49+00:00  code=ab1ebd38  data=9dff9c29 model=0343b401 config=e0f3d62c  [deeper]
-    accuracy=0.964
-fae4bf980e8d  2026-12-26T09:21:49+00:00  code=ab1ebd38  data=9dff9c29 model=f2d0cc52 config=27ab2313  [baseline]
-    accuracy=0.876
-
+$ ledger run --data data --config config.yaml --code train.py --model model -t baseline -- python train.py
+$ ledger run --data data --config config.yaml --code train.py --model model -t deeper -- python train.py
 $ ledger diff baseline deeper
-diff fae4bf980e8d -> 1bccc101d8e7
+diff fb52be545e83 -> 46679ba5369e
 data    data                         unchanged
-model   model                        1 changed, 0 added, 0 removed, 0 unchanged
-  ~ model/forest.joblib  315.1 KB -> 2.8 MB
+model   model                        2 changed, 0 added, 0 removed, 0 unchanged
+  ~ model/forest.joblib  315.1 KB -> 2.7 MB
+  ~ model/metrics.json  20 B -> 20 B
 config  config.yaml                  1 changed, 0 added, 0 removed, 0 unchanged
   ~ config.yaml  49 B -> 65 B
   ~ config.yaml:model.max_depth = 4 -> 12 (int)
+code    train.py                     unchanged
 env                                  unchanged
 tags                                 +deeper -baseline
 
-config keys changed: [('changed', 'model.max_depth', 4, 12)]
-
-$ ledger checkout baseline --force
-checked out fae4bf980e8d into examples/quickstart_run
-  restored  config.yaml
-  restored  model/forest.joblib
-  2 file(s) already matched
-
-model after checkout matches baseline snapshot: True
-done in 0.6s; ledger at examples/quickstart_run/.ledger
+$ ledger verify baseline
+rebuilt fb52be545e83 once in ledger-verify:bda13f2ab500d32b
+  identical    model/forest.joblib
+  identical    model/metrics.json
+  note: not installed, because no index has them: ml-artifact-ledger
+identical (30.3 s)
 ```
 
-The second `config.yaml` also gained a comment line, which a text diff would list. The ledger shows only the key that changed, with its type.
+The second config also gained a comment, which a text diff would list. The ledger shows the key that changed, with its type.
 
-### Use it in your own project
+Then comes a third run in a shell where `MAX_DEPTH=3` was left over from an experiment. The training script prefers it to the config, so the record says depth 12 and the model has depth 3. Rebuilding finds out:
+
+```
+$ ledger verify leftover
+rebuilt 850e01cc063a once in ledger-verify:bda13f2ab500d32b
+  different    model/forest.joblib  (bytes differ, and the format cannot be read)
+  different    model/metrics.json  (1 of 1 values are too far off, most of all accuracy (relative distance 0.09))
+  note: not installed, because no index has them: ml-artifact-ledger
+different (1.1 s)
+```
+
+### In your own project
 
 ```
 uv add git+https://github.com/Esoteriikos/ml-artifact-ledger      # or: pip install git+...
 ledger init
-ledger snapshot --data data/ --model model.pt --config train.yaml -t v1 -m "baseline"
-# ... change things, retrain ...
-ledger snapshot --data data/ --model model.pt --config train.yaml -t v2
-ledger diff v1 v2
-ledger checkout v1 --into /tmp/v1      # or in place: ledger checkout v1 --force
-ledger uses <hash-prefix>              # which snapshots used this data/model/config
-ledger history data/train.csv          # every version of one file across snapshots
+ledger run --data data --config train.yaml --code src --model out -t v1 -- python src/train.py
 ```
+
+| To | Use |
+|---|---|
+| record files that already exist | `ledger snapshot --data data --model model.pt --config train.yaml -t v1` |
+| see what changed | `ledger diff v1 v2` |
+| rebuild a model in a container and compare | `ledger verify v1` |
+| do so when training is not repeatable | `ledger verify v1 --repeats 3` or `--rtol 1e-4` |
+| get the files back | `ledger checkout v1 --into restored` |
+| find every model made from a dataset | `ledger uses <hash>` |
+| see every version of a file | `ledger history data/train.csv` |
+| learn what a config looks like from its history | `ledger schema train.yaml` |
+| check a new config before spending a run on it | `ledger schema train.yaml --check new.yaml` |
+| check what a running service has loaded | `ledger drift v1 http://service:8777/ledger` |
+| share snapshots through S3 | `ledger push s3://bucket/models`, `ledger pull s3://bucket/models v1` |
+| free space | `ledger delete v1`, `ledger gc` |
+| check that everything recorded is intact | `ledger check` |
+
+The same from Python:
 
 ```python
 import ledger
 
-ledger.init(".")
-first = ledger.snapshot(data="data", model="model.pt", config="train.yaml", tags=["v1"])
-second = ledger.snapshot(data="data", model="model.pt", config="train.yaml")
-d = ledger.diff(first, second)  # dict: per axis added/removed/changed_files, config keys, env
-ledger.checkout(first, into="restore")
-for snap in ledger.log():
-    print(snap.short_id, snap.created_at, snap.tags, snap.environment.git_commit)
+led = ledger.init(".")
+first = led.snapshot(data="data", model="model.pt", config="train.yaml", tags=["v1"])
+second = led.snapshot(data="data", model="model.pt", config="train.yaml", tags=["v2"])
+print(led.diff(first, second)["config"]["keys"])
+print(led.verify("v1", repeats=3).verdict)
 ```
 
-What a snapshot records: SHA-256 of every file under each axis, the axis root, git commit/branch/dirty flag of the directory holding `.ledger/`, Python version, every installed package and version, OS, CPU, hostname, tags, message, parent snapshot. Storage is `.ledger/objects/` (one copy per distinct file) and `.ledger/ledger.db` (SQLite).
+### With your framework
+
+```python
+# scikit-learn: saves the estimator, and its numbers in a form that verify can compare
+from ledger.adapters import sklearn
+
+sklearn.snapshot(estimator, "model", data="data/train.csv", tags=["v1"])
+
+# PyTorch: saves safetensors
+from ledger.adapters import torch
+
+torch.snapshot(module, "weights/model.safetensors", data="data", config="train.yaml")
+
+# Hugging Face: records every checkpoint the Trainer saves
+from ledger.adapters.huggingface import LedgerCallback
+
+trainer = Trainer(..., callbacks=[LedgerCallback(data="data/train.jsonl")])
+```
+
+```yaml
+# Hydra: records every job, sweeps included
+hydra:
+  callbacks:
+    ledger: {_target_: ledger.adapters.hydra.LedgerCallback, model: model.npz, data: data/train.csv}
+```
+
+A service registers what it loads, as it loads it, and `ledger drift` compares that with a snapshot:
+
+```python
+from ledger.drift import Loaded
+
+loaded = Loaded()
+weights = np.load(loaded.model("model.npz"))
+settings = loaded.config("train.yaml")
+loaded.serve(port=8777)
+```
 
 ## Results
 
-Each table comes from a JSON file in `results/`, written by the script named in its command. The `benchmark` workflow runs both commands on a fresh machine. Every restored file was compared with its original by hash.
+Every number comes from a JSON file in [`results/`](results), written by the command shown. The `benchmark` workflow runs all of them on a fresh GitHub Actions `ubuntu-latest` machine.
 
-### Storage growth after a small change to a large file
+### Storage after a 1% change to a 1 GiB file
 
-Command: `uv run python results/chunking_bench.py --size-mib 1024` (writes `results/chunking.json`). Data: a 1 GiB file of random bytes. Growth is what the store gained when the changed file was recorded.
+`uv run python results/compare_bench.py --size-mib 1024 --repeats 3`. One 1 GiB random file, 200 random files of 16 KiB and one YAML config. The change is a 1% block of the large file, one small file and one config key.
 
-| Change to the file | Baseline: whole-file store | This project: chunked store | Hardware | Commit |
+| | DVC 3.68.0 | git-lfs 3.8.1 | This project | Commit |
 |---|---|---|---|---|
-| 1% contiguous block rewritten | 1,024.0 MiB | 13.2 MiB (1.29%) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
-| 1% appended | 1,034.2 MiB | 10.6 MiB (1.03%) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
-| 1 KiB inserted at the front | 1,024.0 MiB | 0.8 MiB (0.08%) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
+| Store growth | 1,024.0 MiB | 1,024.0 MiB | **13.6 MiB** | `e8bc9a1` |
 
-### Storage against DVC and git-lfs
+`uv run python results/chunking_bench.py --size-mib 1024`. The same file, stored whole and in chunks.
 
-After a 1% change to a 1 GiB file, this project stores 75 times less than DVC or git-lfs.
+| Change to the file | Whole-file store | This project | Commit |
+|---|---|---|---|
+| 1% block rewritten | 1,024.0 MiB | 13.2 MiB (1.29%) | `e8bc9a1` |
+| 1% appended | 1,034.2 MiB | 10.6 MiB (1.03%) | `e8bc9a1` |
+| 1 KiB inserted at the front | 1,024.0 MiB | 0.8 MiB (0.08%) | `e8bc9a1` |
 
-Command: `uv run python results/compare_bench.py --size-mib 1024 --repeats 3` (writes `results/compare.json`). Data: one 1 GiB random file, 200 random files of 16 KiB and one YAML config. The change is a 1% block of the large file, one small file and one config key. DVC 3.68.0, git-lfs 3.8.1, Python 3.13.18.
+### Telling an honest record from a wrong one
 
-| Step | DVC | git-lfs | This project | Hardware | Commit |
-|---|---|---|---|---|---|
-| Store size after first record | 1,027.1 MiB | 1,027.2 MiB | 1,027.5 MiB | GitHub Actions `ubuntu-latest` | `ec0e87c` |
-| Store growth after the change | 1,024.0 MiB | 1,024.0 MiB | 13.6 MiB | GitHub Actions `ubuntu-latest` | `ec0e87c` |
+`uv run python results/verify_bench.py --container`. A small network whose gradients are added up in the order threads finish, so that no two runs give the same bytes. 40 honest records, and 80 that hide a change: a setting, a seed, some labels, or one edited weight.
 
-The timings of the same run and the trade-offs of the design are in [docs/writeup.md](docs/writeup.md).
+| How rebuilds are compared | Honest records accepted | Wrong records caught | Commit |
+|---|---|---|---|
+| Baseline: same bytes | 0 of 40 | 80 of 80 | `e8bc9a1` |
+| `ledger verify --repeats 3` | 40 of 40 | 80 of 80 | `e8bc9a1` |
+
+### Safety
+
+| Claim | How it is tested, on every push |
+|---|---|
+| `gc` never removes a file a snapshot needs | Random sequences of edits, snapshots, deletions and collections, checked after every step |
+| A killed process leaves a sound ledger | A process is ended before every single write of `snapshot`, `checkout`, `delete` and `gc` |
+| Writers to one S3 bucket do not disturb each other | Eight processes push while another deletes and collects, against MinIO; and 320 random orders of single requests |
+
+The collection and request-order tests each have a counterpart with the safeguard taken out, which must fail.
+
+[docs/writeup.md](docs/writeup.md) has the timings, two more kinds of training, the trade-offs and what was rejected.
 
 ## Design
 
-**The hard problem** is that a trained model is the product of five things that usually live in five places: data, weights, config, code and environment. This library records them together, by content, in one entry.
+**The hard problem** is making "it can be rebuilt" mean something. Training is rarely repeatable to the bit, so comparing one hash would call most honest models wrong.
 
-Choices made:
-
-- **One snapshot across axes.** A snapshot id is the SHA-256 of its manifest: axis hashes, parent id, time, tags and environment. DVC, MLflow and git each hold one axis; here the link between data, weights, config and code is the record itself, not a spreadsheet.
-- **Config diff as trees, not text.** Files are parsed (YAML, JSON, TOML) and flattened to key paths. Reordering and comments produce nothing; `3` vs `"3"` vs `3.0` vs `true` are reported as type changes. Rejected: `difflib` on the text, which is what `git diff` gives and what hides a planted change in a reformatted file.
-- **SHA-256 objects in `.ledger/objects/`**, written through a temp file and rename so an interrupted snapshot cannot leave a corrupt object under a valid name. Files of 8 MiB and up are cut into content-defined chunks (about 1 MiB, found by a multiplicative hash of a sliding 8-byte window, vectorised with numpy); a file's identity stays its whole-file hash, and a `chunks` table holds the recipe. Rejected: BLAKE3 (a native dependency for little gain) and compression (it would blur the storage measurements).
-- **SQLite, one file, no server.** Snapshots, per-axis roots and per-file entries with hash indexes, so "which snapshots used this hash" is a lookup, not a scan.
-- **Content is checked on the way in and on the way out.** A file that changes while it is being recorded is refused, not stored under the wrong hash. A restored file replaces the one on disk only after its hash matches, so a damaged object cannot overwrite a good file.
-- **Checkout never deletes.** Files that differ from the snapshot are refused unless `--force`; files the snapshot does not know about are listed as `extra` and left alone. Restoring elsewhere (`--into`) is always safe.
-- **Packages from `importlib.metadata`**, not a `pip freeze` subprocess: works the same under uv, conda and venv, and takes milliseconds.
+- **One snapshot across all axes.** Its id is the SHA-256 of a manifest: the hash of each axis, parent, time, tags, environment and command. The link between data, weights, config and code is the record itself.
+- **A rebuild gets only what was recorded.** An empty folder, the recorded files, the recorded packages in a container, no network. An existing output is removed first, so a command that writes nothing cannot pass.
+- **The verdict says how sure it is.** `identical`, `equivalent`, `inconclusive` or `different`. Weights are compared tensor by tensor, against a tolerance you give or against how far repeated rebuilds are from each other. Pickles are never loaded.
+- **Configs are compared as trees.** Comments and order do not count. A renamed key is told apart from a removed one, `3` from `"3"`, and defaults can be filled in.
+- **Large files are cut where their content says so.** Chunks average about 1 MiB, so an insertion moves the cuts along with the content and only the chunks around it are new.
+- **The bucket has no shared index.** Objects never change and each snapshot has a manifest of its own, written last. Nothing can be overwritten, and a half-finished push is never listed. Everything pulled is checked against its hash.
+- **A service reports what it has in memory.** Files on a server only say what it would load next time. Values of keys that look like secrets are never sent.
+- **No server and no setup.** One SQLite file and a folder of objects under `.ledger/`. Checkout never deletes, and never overwrites a file that differs unless told to.
 
 ## Resume names
 

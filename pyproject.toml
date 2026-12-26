@@ -1,7 +1,7 @@
 [project]
 name = "ml-artifact-ledger"
 version = "0.1.0"
-description = "One content-addressed snapshot for data, model weights, config, code commit and environment, with structured diffs and checkout."
+description = "One content-addressed snapshot for data, model weights, config, code and environment, with structured diffs and rebuild verification."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
