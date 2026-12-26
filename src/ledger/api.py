@@ -11,7 +11,7 @@ import time
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,7 @@ from ledger.verify import VerifyReport
 LEDGER_DIR = ".ledger"
 READ_AHEAD = 8
 WORKERS = min(8, os.cpu_count() or 1)
+SMALL_FILE_WORKERS = 16  # they wait for the disk, not for the processor
 SETTLED_NS = 2_000_000_000  # coarsest common file timestamp (FAT) is 2 seconds
 _SKIP_DIRS = {".ledger", ".git", "__pycache__"}
 # A file being restored has this ending until it is complete. An interrupted checkout can
@@ -227,7 +228,7 @@ class Ledger:
             rel_root, kind, files = self._collect(axis, Path(raw))
             if axis == "code":
                 files = [f for f in files if not others & {f, *f.parents}]
-            axis_entries = [self._record_file(axis, f, seen, rehash) for f in files]
+            axis_entries = self._record_files(axis, files, seen, rehash)
             entries.extend(axis_entries)
             axes[axis] = AxisRecord(
                 axis=axis,
@@ -339,27 +340,53 @@ class Ledger:
     def _has_content(self, digest: str) -> bool:
         return self.store.has(digest) or self.db.has_recipe(digest)
 
-    def _record_file(
-        self, axis: str, abs_file: Path, seen: list[tuple[str, str, str]], rehash: bool
-    ) -> Entry:
-        """Store one file and describe it. Unchanged files are recognised without reading."""
-        rel = abs_file.relative_to(self.root).as_posix()
-        started = time.time_ns()
-        before = abs_file.stat()
-        signature = file_signature(before)
-        digest = None if rehash else self.db.seen_hash(rel, signature)
-        if digest is None or not self._has_content(digest):
-            digest, size = self._ingest(abs_file, before.st_size)
-            if size != before.st_size or file_signature(abs_file.stat()) != signature:
+    def _record_files(
+        self, axis: str, files: list[Path], seen: list[tuple[str, str, str]], rehash: bool
+    ) -> list[Entry]:
+        """Store files and describe them. Unchanged ones are recognised without reading.
+
+        Small files are stored several at a time: each new object is flushed to disk, and
+        waiting for those flushes one after the other would take most of the time.
+        """
+        entries: list[Entry] = []
+        pending: deque[tuple[int, str, int, Path, Future[tuple[str, int]]]] = deque()
+
+        def finish_one() -> None:
+            index, signature, started, path, result = pending.popleft()
+            digest, size = result.result()
+            entry = entries[index] = replace(entries[index], hash=digest)
+            after = path.stat()
+            if size != entry.size or file_signature(after) != signature:
                 raise LedgerError(
-                    f"{abs_file} changed while it was being snapshotted; nothing was recorded. "
+                    f"{path} changed while it was being snapshotted; nothing was recorded. "
                     "Run the snapshot again once the file is no longer being written"
                 )
             # A file written moments ago could change again without its timestamp moving,
             # so its signature is only trusted once the clock has moved on.
-            if started - before.st_mtime_ns > SETTLED_NS:
-                seen.append((rel, signature, digest))
-        return Entry(axis=axis, path=rel, hash=digest, size=before.st_size)
+            if started - after.st_mtime_ns > SETTLED_NS:
+                seen.append((entry.path, signature, entry.hash))
+
+        with ThreadPoolExecutor(max_workers=SMALL_FILE_WORKERS) as pool:
+            for path in files:
+                started = time.time_ns()
+                before = path.stat()
+                signature = file_signature(before)
+                rel = path.relative_to(self.root).as_posix()
+                known = None if rehash else self.db.seen_hash(rel, signature)
+                entries.append(Entry(axis, rel, known or "", before.st_size))
+                if known and self._has_content(known):
+                    continue
+                if before.st_size < chunking.CHUNK_THRESHOLD:
+                    result = pool.submit(self._ingest, path, before.st_size)
+                else:  # uses threads of its own, and the database, which stays on this one
+                    result = Future()
+                    result.set_result(self._ingest(path, before.st_size))
+                pending.append((len(entries) - 1, signature, started, path, result))
+                if len(pending) >= 2 * SMALL_FILE_WORKERS:
+                    finish_one()
+            while pending:
+                finish_one()
+        return entries
 
     def _ingest(self, abs_file: Path, size: int) -> tuple[str, int]:
         """Read a file once, storing it whole or as chunks. Returns its hash and length.
