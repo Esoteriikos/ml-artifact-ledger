@@ -1,0 +1,55 @@
+[project]
+name = "ml-artifact-ledger"
+version = "0.1.0"
+description = "One content-addressed snapshot for data, model weights, config, code commit and environment, with structured diffs and checkout."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+authors = [{ name = "Shubham" }]
+keywords = ["ml", "versioning", "lineage", "reproducibility", "content-addressed"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "click>=8.1",
+  "pyyaml>=6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Esoteriikos/ml-artifact-ledger"
+
+[project.scripts]
+ledger = "ledger.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.8",
+]
+examples = [
+  "scikit-learn>=1.5",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ledger"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests", "examples"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
