@@ -32,4 +32,6 @@ jobs:
           python-version: "3.13"
       - run: uv run --locked --group examples python examples/quickstart.py | tee quickstart.txt
         shell: bash
-      - run: grep -q "matches baseline snapshot: True" quickstart.txt
+      - name: Restored model matches the baseline
+        run: |
+          grep -q "matches baseline snapshot: True" quickstart.txt
