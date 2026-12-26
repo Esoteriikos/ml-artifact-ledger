@@ -1,8 +1,9 @@
+import sqlite3
 from pathlib import Path
 
 import pytest
 
-from ledger.db import AmbiguousId, LedgerDB, UnknownId
+from ledger.db import AmbiguousId, LedgerDB, UnknownId, _connect
 from ledger.environment import capture, installed_packages
 from ledger.models import AxisRecord, Entry, Environment, Snapshot
 
@@ -98,3 +99,27 @@ def test_capture_environment_outside_git(tmp_path: Path) -> None:
     env = capture(tmp_path)
     assert env.git_commit is None and env.git_dirty is None
     assert installed_packages() == env.packages
+
+
+@pytest.mark.parametrize("failures", [3, 10**9])
+def test_opening_waits_a_moment_for_a_dying_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failures: int
+) -> None:
+    real, left = sqlite3.connect, [failures]
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql: str, *args):
+            if "journal_mode" in sql and left[0] > 0:
+                left[0] -= 1
+                error = sqlite3.OperationalError("disk I/O error")
+                error.sqlite_errorcode = sqlite3.SQLITE_IOERR_TRUNCATE
+                raise error
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: real(*a, **k, factory=Connection))
+    if failures == 3:
+        _connect(tmp_path / "x.db").close()
+        assert left == [0]
+    else:
+        with pytest.raises(sqlite3.OperationalError):
+            _connect(tmp_path / "x.db", patience=0.1)

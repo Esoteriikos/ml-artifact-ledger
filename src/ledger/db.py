@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -92,13 +93,33 @@ class UnknownId(LookupError):
     pass
 
 
+def _connect(path: Path, patience: float = 5.0) -> sqlite3.Connection:
+    """Open the database, waiting for a process that is still being ended.
+
+    On Windows, killing Python in a virtual environment ends its launcher first. For some
+    milliseconds the interpreter still has the write-ahead log mapped, and SQLite cannot
+    shorten it.
+    """
+    deadline = time.monotonic() + patience
+    while True:
+        conn = sqlite3.connect(path, timeout=60)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA journal_mode = WAL")
+            return conn
+        except sqlite3.OperationalError as exc:
+            conn.close()
+            in_use = exc.sqlite_errorcode == sqlite3.SQLITE_IOERR_TRUNCATE
+            if not in_use or time.monotonic() > deadline:
+                raise
+            time.sleep(0.02)
+
+
 class LedgerDB:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
-        self.conn = sqlite3.connect(self.path, timeout=60)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn = _connect(self.path)
         self._migrate()
         with self.conn:
             self.conn.executescript(_SCHEMA)
