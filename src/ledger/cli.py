@@ -12,8 +12,10 @@ import click
 
 from ledger import __version__
 from ledger.api import Ledger, LedgerError
-from ledger.configdiff import ConfigParseError
+from ledger.configdiff import ConfigParseError, load_config
+from ledger.drift import DriftError
 from ledger.models import AXES, Snapshot
+from ledger.schema import check as check_config
 from ledger.verify import VerifyError
 
 
@@ -198,6 +200,96 @@ def verify(
             click.echo(f"  note: {note}")
         click.echo(f"{report.verdict} ({report.duration_s:.1f} s)")
     sys.exit({"failed": 2, "inconclusive": 3, "different": 1}.get(report.verdict, 0))
+
+
+@main.command()
+@click.argument("file", required=False)
+@click.option(
+    "--check",
+    type=click.Path(exists=True, dir_okay=False),
+    help="Compare this config with the history. Exits 1 if something looks wrong.",
+)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_obj
+def schema(root: str | None, file: str | None, check: str | None, as_json: bool) -> None:
+    """Show what a recorded config FILE looks like: types, tuned keys, constant keys."""
+    led = _open(root)
+    found = led.schema(file)
+    if not found:
+        raise click.ClickException(
+            f"no recorded config {file or ''}".rstrip() + "; record one with `snapshot --config`"
+        )
+    if check:
+        if len(found) > 1:
+            raise click.ClickException(f"say which file to compare with: {', '.join(found)}")
+        path = Path(check)
+        try:
+            tree = load_config(path.read_bytes(), path.suffix)
+        except ConfigParseError as exc:
+            raise click.ClickException(str(exc)) from None
+        findings = check_config(next(iter(found.values())), tree)
+        for f in findings:
+            click.echo(f"{f.level:<5}  {f.key}: {f.message}")
+        if not findings:
+            click.echo("nothing unusual")
+        sys.exit(1 if any(f.level == "error" for f in findings) else 0)
+    if as_json:
+        click.echo(json.dumps({k: v.to_dict() for k, v in found.items()}, indent=2, default=str))
+        return
+    for s in found.values():
+        click.echo(f"{s.file}  {s.versions} version(s) in {s.snapshots} snapshot(s)")
+        constant = set(s.constant())
+        for info in s.keys.values():
+            kind = "|".join(sorted(info.types))
+            if info.key in constant:
+                note = f"always {info.values[0]!r}"
+            elif info.distinct > 1:
+                note = f"{info.distinct} values"
+                if info.low is not None:
+                    note += f", {info.low:g} to {info.high:g}"
+            else:
+                note = f"{info.values[0]!r}"
+            if info.present < s.versions:
+                note += f", in {info.present} of {s.versions} versions"
+            click.echo(f"  {info.key:<32} {kind:<12} {note}")
+
+
+@main.command()
+@click.argument("ref")
+@click.argument("url")
+@click.option(
+    "--defaults",
+    type=click.Path(exists=True, dir_okay=False),
+    help="Config file with the program's defaults.",
+)
+@click.option("--no-packages", is_flag=True, help="Skip Python and package versions.")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_obj
+def drift(
+    root: str | None, ref: str, url: str, defaults: str | None, no_packages: bool, as_json: bool
+) -> None:
+    """Check that the service at URL is running exactly what snapshot REF holds.
+
+    Exits 0 when it is, 1 when anything differs and 2 when the service cannot be asked.
+    """
+    led = _open(root)
+    try:
+        report = led.drift(ref, url, defaults, packages=not no_packages)
+    except (LookupError, DriftError, ConfigParseError) as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(2)
+    if as_json:
+        click.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        for line in report.differences:
+            click.echo(f"~ {line}")
+        for line in report.unchecked:
+            click.echo(f"? {line}")
+        if report.matches:
+            click.echo(f"= {', '.join(report.matches)}")
+        state = "in sync with" if report.in_sync else "drifted from"
+        click.echo(f"service is {state} {report.snapshot[:12]}")
+    sys.exit(0 if report.in_sync else 1)
 
 
 def _print_recorded(snap: Snapshot) -> None:

@@ -17,9 +17,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ledger import chunking, configdiff, environment, verify
+from ledger import chunking, configdiff, drift, environment, schema, verify
 from ledger.db import LedgerDB
+from ledger.drift import DriftReport
 from ledger.models import AXES, AxisRecord, Entry, Environment, Run, Snapshot
+from ledger.schema import ConfigSchema
 from ledger.store import ObjectStore, Stored, hash_file
 from ledger.verify import VerifyReport
 
@@ -417,6 +419,24 @@ class Ledger:
             return abs_path.resolve().relative_to(self.root).as_posix()
         except ValueError:
             return path.as_posix()
+
+    def schema(self, file: str | None = None) -> dict[str, ConfigSchema]:
+        """What each config file looks like, learned from every recorded version of it."""
+        return schema.infer(self, file)
+
+    def drift(
+        self,
+        ref: str,
+        service: str | dict[str, Any],
+        defaults: Path | str | None = None,
+        packages: bool = True,
+    ) -> DriftReport:
+        """Compare a running service with a snapshot.
+
+        ``service`` is the address of its ``/ledger`` report, or the report itself.
+        """
+        live = drift.fetch(service) if isinstance(service, str) else service
+        return drift.compare(self, ref, live, defaults, packages)
 
     # ----- diff ------------------------------------------------------------
 
