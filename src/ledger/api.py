@@ -17,10 +17,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ledger import chunking, configdiff, environment
+from ledger import chunking, configdiff, environment, verify
 from ledger.db import LedgerDB
 from ledger.models import AXES, AxisRecord, Entry, Environment, Run, Snapshot
 from ledger.store import ObjectStore, Stored, hash_file
+from ledger.verify import VerifyReport
 
 LEDGER_DIR = ".ledger"
 READ_AHEAD = 8
@@ -266,6 +267,13 @@ class Ledger:
             dirnames[:] = sorted(d for d in dirnames if d not in skip)
             files.extend(Path(dirpath) / name for name in sorted(filenames))
         return rel_root, "dir", files
+
+    def verify(self, ref: str, **options: Any) -> VerifyReport:
+        """Rebuild a snapshot's model from its recorded inputs and compare the two.
+
+        See :func:`ledger.verify.verify` for the options.
+        """
+        return verify.verify(self, ref, **options)
 
     # ----- object storage --------------------------------------------------
 
