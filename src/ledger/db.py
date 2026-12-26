@@ -1,0 +1,242 @@
+"""SQLite ledger: one row per snapshot, one row per file per axis."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from pathlib import Path
+
+from ledger.models import AxisRecord, Entry, Environment, Snapshot
+
+SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS snapshots (
+    id             TEXT PRIMARY KEY,
+    created_at     TEXT NOT NULL,
+    parent         TEXT REFERENCES snapshots(id),
+    message        TEXT,
+    tags           TEXT NOT NULL DEFAULT '[]',
+    git_commit     TEXT,
+    git_branch     TEXT,
+    git_dirty      INTEGER,
+    python_version TEXT NOT NULL,
+    packages       TEXT NOT NULL,
+    os             TEXT NOT NULL,
+    cpu            TEXT NOT NULL,
+    hostname       TEXT
+);
+CREATE TABLE IF NOT EXISTS axes (
+    snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
+    axis        TEXT NOT NULL CHECK (axis IN ('data', 'model', 'config')),
+    root        TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('file', 'dir')),
+    hash        TEXT NOT NULL,
+    files       INTEGER NOT NULL,
+    bytes       INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, axis)
+);
+CREATE INDEX IF NOT EXISTS axes_hash ON axes(hash);
+CREATE TABLE IF NOT EXISTS entries (
+    snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
+    axis        TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    hash        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, axis, path)
+);
+CREATE INDEX IF NOT EXISTS entries_hash ON entries(hash);
+"""
+
+
+class AmbiguousId(LookupError):
+    pass
+
+
+class UnknownId(LookupError):
+    pass
+
+
+class LedgerDB:
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        self.conn = sqlite3.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA journal_mode = WAL")
+        with self.conn:
+            self.conn.executescript(_SCHEMA)
+            self.conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> LedgerDB:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # ----- meta ------------------------------------------------------------
+
+    def head(self) -> str | None:
+        row = self.conn.execute("SELECT value FROM meta WHERE key = 'head'").fetchone()
+        return row["value"] if row else None
+
+    # ----- write -----------------------------------------------------------
+
+    def insert(self, snap: Snapshot, entries: list[Entry]) -> None:
+        env = snap.environment
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO snapshots
+                   (id, created_at, parent, message, tags, git_commit, git_branch, git_dirty,
+                    python_version, packages, os, cpu, hostname)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    snap.id,
+                    snap.created_at,
+                    snap.parent,
+                    snap.message,
+                    json.dumps(snap.tags),
+                    env.git_commit,
+                    env.git_branch,
+                    None if env.git_dirty is None else int(env.git_dirty),
+                    env.python_version,
+                    json.dumps(env.packages, sort_keys=True),
+                    env.os,
+                    env.cpu,
+                    env.hostname,
+                ),
+            )
+            self.conn.executemany(
+                "INSERT INTO axes VALUES (?,?,?,?,?,?,?)",
+                [
+                    (snap.id, a.axis, a.root, a.kind, a.hash, a.files, a.bytes)
+                    for a in snap.axes.values()
+                ],
+            )
+            self.conn.executemany(
+                "INSERT INTO entries VALUES (?,?,?,?,?)",
+                [(snap.id, e.axis, e.path, e.hash, e.size) for e in entries],
+            )
+            self.conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('head', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (snap.id,),
+            )
+
+    # ----- read ------------------------------------------------------------
+
+    def resolve(self, ref: str) -> str:
+        """Turn a full id, a unique prefix, a tag, or HEAD into a full id."""
+        if ref.upper() == "HEAD":
+            head = self.head()
+            if head is None:
+                raise UnknownId("the ledger has no snapshots yet; run `ledger snapshot`")
+            return head
+        rows = self.conn.execute(
+            "SELECT id FROM snapshots WHERE id LIKE ? ORDER BY created_at", (ref + "%",)
+        ).fetchall()
+        if len(rows) == 1:
+            return rows[0]["id"]
+        if len(rows) > 1:
+            raise AmbiguousId(
+                f"{ref!r} matches {len(rows)} snapshots; give more characters of the id"
+            )
+        tagged = self.conn.execute(
+            "SELECT snapshots.id FROM snapshots, json_each(snapshots.tags) "
+            "WHERE json_each.value = ? "
+            "ORDER BY created_at DESC",
+            (ref,),
+        ).fetchall()
+        if tagged:
+            return tagged[0]["id"]
+        raise UnknownId(f"no snapshot with id or tag {ref!r}; run `ledger log` to list them")
+
+    def get(self, ref: str) -> Snapshot:
+        full = self.resolve(ref)
+        row = self.conn.execute("SELECT * FROM snapshots WHERE id = ?", (full,)).fetchone()
+        return self._snapshot_from_row(row)
+
+    def entries(self, snapshot_id: str, axis: str | None = None) -> list[Entry]:
+        sql = "SELECT axis, path, hash, size FROM entries WHERE snapshot_id = ?"
+        params: tuple = (snapshot_id,)
+        if axis:
+            sql += " AND axis = ?"
+            params += (axis,)
+        sql += " ORDER BY axis, path"
+        return [Entry(**dict(r)) for r in self.conn.execute(sql, params)]
+
+    def list(self, limit: int | None = None) -> list[Snapshot]:
+        sql = "SELECT * FROM snapshots ORDER BY created_at DESC, rowid DESC"
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        return [self._snapshot_from_row(r) for r in self.conn.execute(sql)]
+
+    def count(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
+
+    def snapshots_using(self, digest_prefix: str) -> list[tuple[str, str, str]]:
+        """(snapshot_id, axis, path_or_root) for every use of a hash prefix.
+
+        Matches both whole-axis hashes and single-file hashes, so a user can
+        ask which snapshots used a given dataset or a given config file.
+        """
+        like = digest_prefix + "%"
+        rows = self.conn.execute(
+            """SELECT snapshot_id, axis, root AS path FROM axes WHERE hash LIKE ?
+               UNION
+               SELECT snapshot_id, axis, path FROM entries WHERE hash LIKE ?
+               ORDER BY snapshot_id, axis, path""",
+            (like, like),
+        ).fetchall()
+        return [(r["snapshot_id"], r["axis"], r["path"]) for r in rows]
+
+    def all_hashes(self) -> Iterator[str]:
+        for r in self.conn.execute("SELECT DISTINCT hash FROM entries"):
+            yield r["hash"]
+
+    # ----- helpers ---------------------------------------------------------
+
+    def _snapshot_from_row(self, row: sqlite3.Row) -> Snapshot:
+        env = Environment(
+            python_version=row["python_version"],
+            packages=json.loads(row["packages"]),
+            os=row["os"],
+            cpu=row["cpu"],
+            hostname=row["hostname"],
+            git_commit=row["git_commit"],
+            git_branch=row["git_branch"],
+            git_dirty=None if row["git_dirty"] is None else bool(row["git_dirty"]),
+        )
+        axes = {
+            r["axis"]: AxisRecord(
+                axis=r["axis"],
+                root=r["root"],
+                kind=r["kind"],
+                hash=r["hash"],
+                files=r["files"],
+                bytes=r["bytes"],
+            )
+            for r in self.conn.execute(
+                "SELECT * FROM axes WHERE snapshot_id = ? ORDER BY axis", (row["id"],)
+            )
+        }
+        return Snapshot(
+            id=row["id"],
+            created_at=row["created_at"],
+            parent=row["parent"],
+            message=row["message"],
+            tags=json.loads(row["tags"]),
+            environment=env,
+            axes=axes,
+        )
