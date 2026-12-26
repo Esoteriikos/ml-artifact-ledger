@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from difflib import get_close_matches
+from fnmatch import fnmatch
 from typing import TYPE_CHECKING, Any
 
 from ledger import configdiff
@@ -110,23 +111,26 @@ def build(file: str, trees: Iterable[Any], snapshots: int = 0) -> ConfigSchema:
 
 
 def infer(led: Ledger, file: str | None = None) -> dict[str, ConfigSchema]:
-    """Schemas of every recorded config file, or only of ``file``."""
+    """Schemas of every recorded config file, or one for all that match ``file``."""
     hashes: dict[str, dict[str, None]] = {}
     snapshots: Counter[str] = Counter()
+    suffixes: dict[str, str] = {}
     for snap in reversed(led.log()):
         for entry in led.entries(snap.id, "config"):
             suffix = entry.path[entry.path.rfind(".") :].lower()
-            if suffix in configdiff.SUPPORTED_SUFFIXES and file in (None, entry.path):
-                hashes.setdefault(entry.path, {})[entry.hash] = None
-                snapshots[entry.path] += 1
+            if suffix not in configdiff.SUPPORTED_SUFFIXES:
+                continue
+            if file is None or entry.path == file or fnmatch(entry.path, file):
+                name = file or entry.path
+                suffixes[name] = suffix
+                hashes.setdefault(name, {})[entry.hash] = None
+                snapshots[name] += 1
     out = {}
     for path, versions in hashes.items():
         trees = []
         for digest in versions:
             try:
-                trees.append(
-                    configdiff.load_config(led.read_bytes(digest), path[path.rfind(".") :])
-                )
+                trees.append(configdiff.load_config(led.read_bytes(digest), suffixes[path]))
             except (configdiff.ConfigParseError, UnicodeDecodeError):
                 continue
         if trees:

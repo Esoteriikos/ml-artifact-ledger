@@ -82,3 +82,16 @@ jobs:
           nohup ~/go/bin/minio server "$RUNNER_TEMP/minio" --address 127.0.0.1:9000 > minio.log 2>&1 &
           curl -sf --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:9000/minio/health/ready
       - run: uv run pytest -m s3 -s
+
+  adapters:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked --group dev --group adapters
+      - run: uv run --no-sync pytest tests/test_adapters.py -rs
+        env:
+          LEDGER_TEST_ADAPTERS: "1"
+          HF_HUB_OFFLINE: "1"

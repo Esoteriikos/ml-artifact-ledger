@@ -505,7 +505,11 @@ class Ledger:
             return path.as_posix()
 
     def schema(self, file: str | None = None) -> dict[str, ConfigSchema]:
-        """What each config file looks like, learned from every recorded version of it."""
+        """What each config file looks like, learned from every recorded version of it.
+
+        ``file`` may be a pattern such as ``runs/*/config.yaml``, to learn from all the
+        files it matches together.
+        """
         return schema.infer(self, file)
 
     def drift(
@@ -557,10 +561,13 @@ class Ledger:
             "removed": [],
             "unchanged": 0,
         }
-        ea = {e.path: e for e in self.db.entries(sa.id, axis)}
-        eb = {e.path: e for e in self.db.entries(sb.id, axis)}
-        for path in sorted(set(ea) | set(eb)):
-            x, y = ea.get(path), eb.get(path)
+        # Runs that each write to a folder of their own are compared file by file inside it.
+        moved = bool(ra and rb and ra.root != rb.root and ra.kind == rb.kind)
+        ea = {_below(e.path, ra if moved else None): e for e in self.db.entries(sa.id, axis)}
+        eb = {_below(e.path, rb if moved else None): e for e in self.db.entries(sb.id, axis)}
+        for name in sorted(set(ea) | set(eb)):
+            x, y = ea.get(name), eb.get(name)
+            path = (y or x).path
             if x and not y:
                 result["removed"].append({"path": path, "hash": x.hash, "size": x.size})
             elif y and not x:
@@ -689,6 +696,13 @@ def file_signature(st: os.stat_result) -> str:
     On Windows the change time is the creation time, which does no harm here.
     """
     return f"{st.st_size}:{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+def _below(path: str, root: AxisRecord | None) -> str:
+    """A file's place inside the folder that was recorded, or its full path without one."""
+    if root is None:
+        return path
+    return "" if root.kind == "file" else path.removeprefix(root.root.rstrip("/") + "/")
 
 
 def diff_environment(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
