@@ -1,0 +1,48 @@
+name: benchmark
+
+# Runs on a fresh machine with nothing else on it. Each job prints its JSON report,
+# which is what gets committed to results/.
+on:
+  workflow_dispatch:
+    inputs:
+      size_mib:
+        description: Size of the large file in MiB
+        default: "1024"
+      repeats:
+        description: Repeats for the comparison
+        default: "3"
+
+permissions:
+  contents: read
+
+env:
+  SIZE_MIB: ${{ inputs.size_mib }}
+  REPEATS: ${{ inputs.repeats }}
+
+jobs:
+  chunking:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - run: uv run python results/chunking_bench.py --size-mib "$SIZE_MIB"
+      - run: cat results/chunking.json
+
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - run: uv tool install dvc==3.68.0
+      - run: >
+          uv run python results/compare_bench.py --size-mib "$SIZE_MIB"
+          --repeats "$REPEATS" --note "GitHub Actions ubuntu-latest runner"
+      - run: cat results/compare.json
