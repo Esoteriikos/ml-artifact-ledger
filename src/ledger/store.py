@@ -100,9 +100,13 @@ class ObjectStore:
             with os.fdopen(fd, "wb") as out:
                 writer(out)
             os.replace(tmp, target)
-        except BaseException:
+        except BaseException as exc:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
+            # Windows refuses to replace a file someone has open. If that file is this
+            # very object, another writer got there first and there is nothing to do.
+            if isinstance(exc, PermissionError) and target.is_file():
+                return
             raise
 
     # ----- read ------------------------------------------------------------

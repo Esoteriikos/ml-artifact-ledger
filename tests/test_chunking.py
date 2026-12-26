@@ -1,3 +1,4 @@
+import os
 import random
 from pathlib import Path
 
@@ -129,10 +130,11 @@ def test_ledger_stores_only_changed_chunks(tmp_path: Path, change: str) -> None:
 def test_unchanged_large_file_is_not_rechunked(tmp_path: Path, monkeypatch) -> None:
     f = tmp_path / "data.bin"
     f.write_bytes(_random_bytes(9 * MIB, 2))
+    os.utime(f, (1_000_000_000, 1_000_000_000))
     led = Ledger.init(tmp_path)
     led.snapshot(data="data.bin")
     calls = []
-    monkeypatch.setattr(chunking, "iter_chunks", lambda fh: calls.append(1) or iter(()))
+    monkeypatch.setattr(chunking, "iter_chunks", lambda fh, pool=None: calls.append(1) or iter(()))
     led.snapshot(data="data.bin")
     assert calls == []
 

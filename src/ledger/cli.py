@@ -59,6 +59,7 @@ def init(directory: str) -> None:
 @click.option("--config", type=click.Path(exists=True), help="Config file (YAML, JSON or TOML).")
 @click.option("--tag", "-t", multiple=True, help="Tag; repeatable. `ledger diff` accepts tags.")
 @click.option("--message", "-m", default=None, help="Free-text note.")
+@click.option("--rehash", is_flag=True, help="Read every file, even ones that look unchanged.")
 @click.option("--json", "as_json", is_flag=True, help="Print the snapshot record as JSON.")
 @click.pass_obj
 def snapshot(
@@ -68,12 +69,13 @@ def snapshot(
     config: str | None,
     tag: tuple[str, ...],
     message: str | None,
+    rehash: bool,
     as_json: bool,
 ) -> None:
     """Record the current data, model and config together with code and environment."""
     led = _open(root)
     try:
-        sid = led.snapshot(data=data, model=model, config=config, tags=tag, message=message)
+        sid = led.snapshot(data, model, config, tags=tag, message=message, rehash=rehash)
     except LedgerError as exc:
         raise click.ClickException(str(exc)) from None
     snap = led.get(sid)

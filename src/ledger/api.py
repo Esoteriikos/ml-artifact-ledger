@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import os
+import time
 from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -17,10 +18,12 @@ from typing import Any
 from ledger import chunking, configdiff, environment
 from ledger.db import LedgerDB
 from ledger.models import AXES, AxisRecord, Entry, Snapshot
-from ledger.store import ContentMismatch, ObjectStore, hash_file
+from ledger.store import ObjectStore, Stored, hash_file
 
 LEDGER_DIR = ".ledger"
 READ_AHEAD = 8
+WORKERS = min(8, os.cpu_count() or 1)
+SETTLED_NS = 2_000_000_000  # coarsest common file timestamp (FAT) is 2 seconds
 _SKIP_DIRS = {".ledger", ".git", "__pycache__"}
 
 
@@ -103,10 +106,13 @@ class Ledger:
         config: Path | str | None = None,
         tags: Iterable[str] | None = None,
         message: str | None = None,
+        rehash: bool = False,
     ) -> str:
         """Record data, model and config files plus code commit and environment.
 
         Returns the new snapshot id. The user's files are only read, never moved.
+        A file whose size and times match its last snapshot is not read again;
+        ``rehash`` reads every file regardless.
         """
         given = {"data": data, "model": model, "config": config}
         given = {k: v for k, v in given.items() if v is not None}
@@ -115,10 +121,10 @@ class Ledger:
 
         entries: list[Entry] = []
         axes: dict[str, AxisRecord] = {}
+        seen: list[tuple[str, str, str]] = []
         for axis, raw in given.items():
-            rel_root, kind, axis_entries = self._collect(axis, Path(raw))
-            for e in axis_entries:
-                self._store_file(self.root / e.path, e.hash, e.size)
+            rel_root, kind, files = self._collect(axis, Path(raw))
+            axis_entries = [self._record_file(axis, f, seen, rehash) for f in files]
             entries.extend(axis_entries)
             axes[axis] = AxisRecord(
                 axis=axis,
@@ -154,9 +160,10 @@ class Ledger:
             axes=axes,
         )
         self.db.insert(snap, entries)
+        self.db.remember_files(seen)
         return snap_id
 
-    def _collect(self, axis: str, path: Path) -> tuple[str, str, list[Entry]]:
+    def _collect(self, axis: str, path: Path) -> tuple[str, str, list[Path]]:
         abs_path = (self.root / path).resolve() if not path.is_absolute() else path.resolve()
         if not abs_path.exists():
             raise LedgerError(f"{axis}: {path} does not exist")
@@ -168,54 +175,67 @@ class Ledger:
                 "move it inside, or run `ledger init` in a directory that contains it"
             ) from None
         if abs_path.is_file():
-            return rel_root, "file", [self._entry(axis, abs_path)]
-        entries: list[Entry] = []
+            return rel_root, "file", [abs_path]
+        files: list[Path] = []
         for dirpath, dirnames, filenames in os.walk(abs_path):
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
-            for name in sorted(filenames):
-                entries.append(self._entry(axis, Path(dirpath) / name))
-        return rel_root, "dir", entries
-
-    def _entry(self, axis: str, abs_file: Path) -> Entry:
-        return Entry(
-            axis=axis,
-            path=abs_file.relative_to(self.root).as_posix(),
-            hash=hash_file(abs_file),
-            size=abs_file.stat().st_size,
-        )
+            files.extend(Path(dirpath) / name for name in sorted(filenames))
+        return rel_root, "dir", files
 
     # ----- object storage --------------------------------------------------
 
-    def _store_file(self, abs_file: Path, digest: str, size: int) -> None:
-        """Store a file whole, or as content-defined chunks when it is large.
+    def _has_content(self, digest: str) -> bool:
+        return self.store.has(digest) or self.db.has_recipe(digest)
 
-        ``digest`` is the whole-file hash already computed by ``_entry``; a file
-        whose object or chunk recipe is already present is not read again.
+    def _record_file(
+        self, axis: str, abs_file: Path, seen: list[tuple[str, str, str]], rehash: bool
+    ) -> Entry:
+        """Store one file and describe it. Unchanged files are recognised without reading."""
+        rel = abs_file.relative_to(self.root).as_posix()
+        started = time.time_ns()
+        before = abs_file.stat()
+        signature = file_signature(before)
+        digest = None if rehash else self.db.seen_hash(rel, signature)
+        if digest is None or not self._has_content(digest):
+            digest, size = self._ingest(abs_file, before.st_size)
+            if size != before.st_size or file_signature(abs_file.stat()) != signature:
+                raise LedgerError(
+                    f"{abs_file} changed while it was being snapshotted; nothing was recorded. "
+                    "Run the snapshot again once the file is no longer being written"
+                )
+            # A file written moments ago could change again without its timestamp moving,
+            # so its signature is only trusted once the clock has moved on.
+            if started - before.st_mtime_ns > SETTLED_NS:
+                seen.append((rel, signature, digest))
+        return Entry(axis=axis, path=rel, hash=digest, size=before.st_size)
+
+    def _ingest(self, abs_file: Path, size: int) -> tuple[str, int]:
+        """Read a file once, storing it whole or as chunks. Returns its hash and length.
+
+        The hash is taken over the same bytes that are stored, so the two always agree.
         """
-        if self.store.has(digest) or self.db.has_recipe(digest):
-            return
-        changed = LedgerError(
-            f"{abs_file} changed while it was being snapshotted; nothing was recorded. "
-            "Run the snapshot again once the file is no longer being written"
-        )
         if size < chunking.CHUNK_THRESHOLD:
-            try:
-                stored = self.store.put_file(abs_file)
-            except ContentMismatch:
-                raise changed from None
-            if stored.hash != digest:
-                raise changed
-            return
-        recipe: list[tuple[str, int]] = []
+            stored = self.store.put_bytes(abs_file.read_bytes())
+            return stored.hash, stored.size
         hasher = hashlib.sha256()
-        with open(abs_file, "rb") as fh:
-            for _offset, data in chunking.iter_chunks(fh):
+        recipe: list[tuple[str, int]] = []
+        pending: deque[Future[Stored]] = deque()
+
+        def finish_one() -> None:
+            chunk = pending.popleft().result()
+            recipe.append((chunk.hash, chunk.size))
+
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool, open(abs_file, "rb") as fh:
+            for _offset, data in chunking.iter_chunks(fh, pool):
+                pending.append(pool.submit(self.store.put_bytes, data))
                 hasher.update(data)
-                chunk = self.store.put_bytes(data)
-                recipe.append((chunk.hash, chunk.size))
-        if hasher.hexdigest() != digest:
-            raise changed
+                if len(pending) >= READ_AHEAD:
+                    finish_one()
+            while pending:
+                finish_one()
+        digest = hasher.hexdigest()
         self.db.put_recipe(digest, recipe)
+        return digest, sum(n for _, n in recipe)
 
     def _iter_content(self, digest: str) -> Iterator[bytes]:
         """Blocks of a stored file, whole or reassembled from its chunks."""
@@ -445,6 +465,14 @@ class Ledger:
 # ----- pure helpers ----------------------------------------------------------
 
 
+def file_signature(st: os.stat_result) -> str:
+    """Changes whenever a file is written: size, inode, modification and change time.
+
+    On Windows the change time is the creation time, which does no harm here.
+    """
+    return f"{st.st_size}:{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
 def axis_hash(entries: list[Entry]) -> str:
     """One hash for a whole axis: sorted (path, hash) pairs, so order on disk is irrelevant."""
     lines = sorted(f"{e.path}\0{e.hash}\n" for e in entries)
@@ -483,8 +511,9 @@ def snapshot(
     tags: Iterable[str] | None = None,
     message: str | None = None,
     root: Path | str | None = None,
+    rehash: bool = False,
 ) -> str:
-    return Ledger.find(root).snapshot(data, model, config, tags, message)
+    return Ledger.find(root).snapshot(data, model, config, tags, message, rehash)
 
 
 def diff(a: str, b: str, root: Path | str | None = None) -> dict[str, Any]:
