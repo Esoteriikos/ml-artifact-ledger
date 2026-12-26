@@ -47,7 +47,8 @@ def test_byte_identical_restore_of_nested_binary_tree(tmp_path: Path) -> None:
     led.checkout("first", force=True)
     for rel, content in files.items():
         assert (tmp_path / rel).read_bytes() == content, rel
-    assert hash_file(target) == led.entries(first, "data")[0].hash
+    by_path = {e.path: e for e in led.entries(first, "data")}
+    assert hash_file(target) == by_path["data/raw/a.bin"].hash
 
 
 def test_empty_directory_snapshot(tmp_path: Path) -> None:
