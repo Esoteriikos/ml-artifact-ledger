@@ -327,12 +327,20 @@ class Ledger:
 
     # ----- diff ------------------------------------------------------------
 
-    def diff(self, a: str, b: str) -> dict[str, Any]:
-        """Structured difference between two snapshots on every axis."""
+    def diff(self, a: str, b: str, defaults: Path | str | None = None) -> dict[str, Any]:
+        """Structured difference between two snapshots on every axis.
+
+        ``defaults`` names a config file holding the program's default values. Keys
+        a snapshot's config does not set are then compared as if set to them.
+        """
+        tree = None
+        if defaults is not None:
+            path = Path(defaults)
+            tree = configdiff.load_config(path.read_bytes(), path.suffix)
         sa, sb = self.db.get(a), self.db.get(b)
         out: dict[str, Any] = {"a": sa.id, "b": sb.id}
         for axis in AXES:
-            out[axis] = self._diff_axis(axis, sa, sb)
+            out[axis] = self._diff_axis(axis, sa, sb, tree)
         out["environment"] = diff_environment(sa.environment.to_dict(), sb.environment.to_dict())
         out["tags"] = {
             "added": sorted(set(sb.tags) - set(sa.tags)),
@@ -340,7 +348,9 @@ class Ledger:
         }
         return out
 
-    def _diff_axis(self, axis: str, sa: Snapshot, sb: Snapshot) -> dict[str, Any]:
+    def _diff_axis(
+        self, axis: str, sa: Snapshot, sb: Snapshot, defaults: Any | None = None
+    ) -> dict[str, Any]:
         ra, rb = sa.axes.get(axis), sb.axes.get(axis)
         result: dict[str, Any] = {
             "root": {"a": ra.root if ra else None, "b": rb.root if rb else None},
@@ -372,11 +382,13 @@ class Ledger:
             not result["added"] and not result["removed"] and not result["changed_files"]
         )
         if axis == "config":
-            result["keys"], result["parse_errors"] = self._diff_config_keys(result["changed_files"])
+            result["keys"], result["parse_errors"] = self._diff_config_keys(
+                result["changed_files"], defaults
+            )
         return result
 
     def _diff_config_keys(
-        self, changed: list[dict[str, Any]]
+        self, changed: list[dict[str, Any]], defaults: Any | None
     ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         """Key-level changes for every changed config file we can parse."""
         keys: list[dict[str, Any]] = []
@@ -392,6 +404,7 @@ class Ledger:
                     self.read_bytes(c["b"]["hash"]),
                     suffix,
                     file=path,
+                    defaults=defaults,
                 )
             except (configdiff.ConfigParseError, UnicodeDecodeError) as exc:
                 errors.append({"file": path, "error": str(exc)})
@@ -516,8 +529,10 @@ def snapshot(
     return Ledger.find(root).snapshot(data, model, config, tags, message, rehash)
 
 
-def diff(a: str, b: str, root: Path | str | None = None) -> dict[str, Any]:
-    return Ledger.find(root).diff(a, b)
+def diff(
+    a: str, b: str, root: Path | str | None = None, defaults: Path | str | None = None
+) -> dict[str, Any]:
+    return Ledger.find(root).diff(a, b, defaults)
 
 
 def checkout(

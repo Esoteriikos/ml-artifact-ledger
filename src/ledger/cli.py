@@ -11,6 +11,7 @@ import click
 
 from ledger import __version__
 from ledger.api import Ledger, LedgerError
+from ledger.configdiff import ConfigParseError
 from ledger.models import AXES, Snapshot
 
 
@@ -169,14 +170,19 @@ def show(root: str | None, ref: str, as_json: bool) -> None:
 @main.command()
 @click.argument("a")
 @click.argument("b", default="HEAD")
+@click.option(
+    "--defaults",
+    type=click.Path(exists=True, dir_okay=False),
+    help="Config file with the program's defaults; keys left unset count as set to these.",
+)
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_obj
-def diff(root: str | None, a: str, b: str, as_json: bool) -> None:
+def diff(root: str | None, a: str, b: str, defaults: str | None, as_json: bool) -> None:
     """Show what changed between snapshots A and B on every axis."""
     led = _open(root)
     try:
-        d = led.diff(a, b)
-    except LookupError as exc:
+        d = led.diff(a, b, defaults)
+    except (LookupError, ConfigParseError) as exc:
         raise click.ClickException(str(exc)) from None
     if as_json:
         click.echo(json.dumps(d, indent=2))
@@ -243,12 +249,13 @@ def _render_key_change(kc: dict[str, Any]) -> str:
         return f"+ {kc['file']}:{kc['key']} = {kc['new']!r} ({kc['new_type']})"
     if op == "removed":
         return f"- {kc['file']}:{kc['key']} = {kc['old']!r} ({kc['old_type']})"
+    if op == "renamed":
+        return f"> {kc['file']}:{kc['old_key']} renamed to {kc['key']} = {kc['new']!r}"
+    old = f"{kc['old']!r}" + (" [default]" if kc["old_is_default"] else "")
+    new = f"{kc['new']!r}" + (" [default]" if kc["new_is_default"] else "")
     if op == "type_changed":
-        return (
-            f"~ {kc['file']}:{kc['key']} = {kc['old']!r} ({kc['old_type']}) -> "
-            f"{kc['new']!r} ({kc['new_type']})"
-        )
-    return f"~ {kc['file']}:{kc['key']} = {kc['old']!r} -> {kc['new']!r} ({kc['new_type']})"
+        old += f" ({kc['old_type']})"
+    return f"~ {kc['file']}:{kc['key']} = {old} -> {new} ({kc['new_type']})"
 
 
 @main.command()
