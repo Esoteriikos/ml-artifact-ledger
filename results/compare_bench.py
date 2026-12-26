@@ -1,28 +1,27 @@
-"""Compare snapshot time and storage with DVC and git-lfs on the same files.
+"""Compare time and storage with DVC and git-lfs on the same files.
 
-    uv run python results/compare_bench.py [--size-mib 1024] [--out results/compare.json]
+    uv run python results/compare_bench.py [--size-mib 256] [--repeats 3]
 
-Each tool gets a fresh directory holding the same content: one large random
-file (data/big.bin), 200 small random files (data/small/*.bin, 16 KiB each) and
-one config (config.yaml). Steps timed for each tool:
+Needs git, git-lfs and dvc (``uv tool install dvc``). Every tool gets a fresh git
+repository with one large random file, 200 random files of 16 KiB and a YAML
+config, and is driven through its command line, so process start-up counts for
+all of them. "Record" ends with the state saved under a name: ``ledger snapshot``
+here, ``dvc add`` plus a git commit and tag for DVC, a git commit and tag for
+git-lfs. Restores are checked by hashing every file.
 
-  v1       record everything the first time
-  same     record again with nothing changed
-  v2       record after a 1% contiguous change to big.bin, one small file
-           rewritten and one config key changed
-  restore  bring v1's files back
-
-Storage is the size of the tool's own store after v1 and after v2 (.ledger/,
-.dvc/cache/, .git/lfs/objects/). Wall-clock, single run, no warm-up, so the
-numbers are indicative. Random data is the worst case for every tool.
+Tools take turns within each repeat, so other load on the machine falls on all of
+them. The report keeps every sample; compare medians and look at the range.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import shutil
+import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -32,218 +31,194 @@ from pathlib import Path
 import numpy as np
 
 import ledger
-from ledger.api import Ledger
+from ledger.store import hash_file
 
 MIB = 1024 * 1024
 SMALL_FILES = 200
 SMALL_SIZE = 16 * 1024
+STEPS = ("first_s", "unchanged_s", "changed_s", "restore_s")
+STORES = {"ledger": [".ledger"], "dvc": [".dvc/cache"], "git-lfs": [".git/lfs", ".git/objects"]}
+
+# A neutral git identity and no user or system git settings: Git for Windows turns on
+# line-ending conversion system-wide, which would change config.yaml on restore.
+ENV = os.environ | {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "benchmark",
+    "GIT_AUTHOR_EMAIL": "benchmark@example.invalid",
+    "GIT_COMMITTER_NAME": "benchmark",
+    "GIT_COMMITTER_EMAIL": "benchmark@example.invalid",
+    "DVC_NO_ANALYTICS": "1",
+}
 
 
-def sh(cmd: list[str], cwd: Path, env: dict | None = None) -> str:
-    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False, env=env)
-    if proc.returncode != 0:
-        raise RuntimeError(f"{' '.join(cmd)} failed in {cwd}:\n{proc.stdout}\n{proc.stderr}")
-    return proc.stdout
-
-
-def timed(fn, *args):
-    t = time.perf_counter()
-    fn(*args)
-    return round(time.perf_counter() - t, 2)
-
-
-def dir_bytes(path: Path) -> int:
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) if path.exists() else 0
+def random_bytes(seed: int, n: int) -> bytes:
+    return np.random.default_rng(seed).integers(0, 256, n, dtype=np.uint8).tobytes()
 
 
 def write_content(root: Path, size: int) -> None:
-    rng = np.random.default_rng(1)
     (root / "data" / "small").mkdir(parents=True)
     with open(root / "data" / "big.bin", "wb") as fh:
-        left = size
-        while left:
-            n = min(64 * MIB, left)
-            fh.write(rng.integers(0, 256, n, dtype=np.uint8).tobytes())
-            left -= n
+        for i, start in enumerate(range(0, size, 64 * MIB)):
+            fh.write(random_bytes(1000 + i, min(64 * MIB, size - start)))
     for i in range(SMALL_FILES):
-        (root / "data" / "small" / f"{i:03d}.bin").write_bytes(
-            rng.integers(0, 256, SMALL_SIZE, dtype=np.uint8).tobytes()
-        )
-    (root / "config.yaml").write_text("lr: 0.1\ndepth: 4\n")
+        (root / "data" / "small" / f"{i:03d}.bin").write_bytes(random_bytes(i, SMALL_SIZE))
+    (root / "config.yaml").write_text("lr: 0.1\ndepth: 4\n", newline="\n")
 
 
-def mutate(root: Path, size: int) -> None:
-    rng = np.random.default_rng(2)
+def change_content(root: Path, size: int) -> None:
     with open(root / "data" / "big.bin", "r+b") as fh:
         fh.seek(size // 2)
-        fh.write(rng.integers(0, 256, size // 100, dtype=np.uint8).tobytes())
-    (root / "data" / "small" / "007.bin").write_bytes(
-        rng.integers(0, 256, SMALL_SIZE, dtype=np.uint8).tobytes()
-    )
-    (root / "config.yaml").write_text("lr: 0.1\ndepth: 12\n")
+        fh.write(random_bytes(5000, size // 100))
+    (root / "data" / "small" / "007.bin").write_bytes(random_bytes(5001, SMALL_SIZE))
+    (root / "config.yaml").write_text("lr: 0.1\ndepth: 12\n", newline="\n")
 
 
-def big_hash(root: Path) -> str:
-    from ledger.store import hash_file
-
-    return hash_file(root / "data" / "big.bin")
-
-
-# ----- ledger -----------------------------------------------------------------
+def content_hashes(root: Path) -> dict[str, str]:
+    files = [root / "config.yaml", *(p for p in (root / "data").rglob("*") if p.is_file())]
+    return {p.relative_to(root).as_posix(): hash_file(p) for p in files}
 
 
-def run_ledger(root: Path, size: int) -> dict:
-    led = Ledger.init(root)
-    r: dict = {"tool": "ledger", "version": ledger.__version__}
-    first_hash = big_hash(root)
-    ids = {}
-
-    def snap(tag: str) -> None:
-        ids[tag] = led.snapshot(data="data", config="config.yaml", tags=[tag])
-
-    r["v1_s"] = timed(snap, "v1")
-    r["store_after_v1"] = dir_bytes(root / ".ledger")
-    r["same_s"] = timed(snap, "same")
-    mutate(root, size)
-    r["v2_s"] = timed(snap, "v2")
-    r["store_after_v2"] = dir_bytes(root / ".ledger")
-    r["restore_s"] = timed(lambda: led.checkout(ids["v1"], force=True))
-    r["restore_ok"] = big_hash(root) == first_hash
-    led.close()
-    return r
+def dir_bytes(path: Path) -> int:
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
-# ----- DVC --------------------------------------------------------------------
+def remove_tree(path: Path) -> None:
+    def writable(func, name, _exc) -> None:  # git and dvc mark objects read-only
+        os.chmod(name, stat.S_IWRITE)
+        func(name)
+
+    shutil.rmtree(path, onexc=writable)
 
 
-def run_dvc(root: Path, size: int, dvc: str) -> dict:
-    env = _git_env()
-    sh(["git", "init", "-q"], root, env)
-    sh([dvc, "init", "-q"], root, env)
-    sh(["git", "add", "-A"], root, env)
-    sh(["git", "commit", "-q", "-m", "init"], root, env)
-    r: dict = {"tool": "dvc", "version": sh([dvc, "--version"], root, env).strip()}
-    first_hash = big_hash(root)
+class Tool:
+    def __init__(self, name: str, root: Path, dvc: str) -> None:
+        self.name, self.root, self.dvc = name, root, dvc
 
-    def record(tag: str) -> None:
-        sh([dvc, "add", "-q", "data", "config.yaml"], root, env)
-        sh(["git", "add", "-A"], root, env)
-        sh(["git", "commit", "-q", "--allow-empty", "-m", tag], root, env)
-        sh(["git", "tag", tag], root, env)
+    def run(self, *cmd: str) -> str:
+        proc = subprocess.run(cmd, cwd=self.root, env=ENV, capture_output=True, text=True)
+        if proc.returncode:
+            raise RuntimeError(f"{' '.join(cmd)}\n{proc.stdout}{proc.stderr}")
+        return proc.stdout
 
-    r["v1_s"] = timed(record, "v1")
-    r["store_after_v1"] = dir_bytes(root / ".dvc" / "cache")
-    r["same_s"] = timed(record, "same")
-    mutate(root, size)
-    r["v2_s"] = timed(record, "v2")
-    r["store_after_v2"] = dir_bytes(root / ".dvc" / "cache")
+    def ledger(self, *args: str) -> None:
+        self.run(sys.executable, "-m", "ledger.cli", *args)
 
-    def restore() -> None:
-        sh(["git", "checkout", "-q", "v1", "--", "data.dvc", "config.yaml.dvc"], root, env)
-        sh([dvc, "checkout", "-q", "--force"], root, env)
+    def commit(self, tag: str) -> None:
+        self.run("git", "add", "-A")
+        self.run("git", "commit", "-q", "--allow-empty", "-m", tag)
+        self.run("git", "tag", tag)
 
-    r["restore_s"] = timed(restore)
-    r["restore_ok"] = big_hash(root) == first_hash
-    return r
+    def setup(self) -> None:
+        self.run("git", "init", "-q")
+        if self.name == "ledger":
+            self.ledger("init")
+        elif self.name == "dvc":
+            self.run(self.dvc, "init", "-q")
+        else:
+            self.run("git", "lfs", "install", "--local")
+            self.run("git", "lfs", "track", "data/**")
 
+    def record(self, tag: str) -> None:
+        if self.name == "ledger":
+            self.ledger("snapshot", "--data", "data", "--config", "config.yaml", "-t", tag)
+            return
+        if self.name == "dvc":
+            self.run(self.dvc, "add", "-q", "data", "config.yaml")
+        self.commit(tag)
 
-# ----- git-lfs ----------------------------------------------------------------
+    def restore(self, tag: str) -> None:
+        if self.name == "ledger":
+            self.ledger("checkout", tag, "--force")
+            return
+        self.run("git", "checkout", "-q", tag)
+        if self.name == "dvc":
+            self.run(self.dvc, "checkout", "-q", "--force")
 
-
-def run_git_lfs(root: Path, size: int) -> dict:
-    env = _git_env()
-    sh(["git", "init", "-q"], root, env)
-    sh(["git", "lfs", "install", "--local"], root, env)
-    sh(["git", "lfs", "track", "data/**"], root, env)
-    r: dict = {"tool": "git-lfs", "version": sh(["git", "lfs", "version"], root, env).strip()}
-    first_hash = big_hash(root)
-
-    def record(tag: str) -> None:
-        sh(["git", "add", "-A"], root, env)
-        sh(["git", "commit", "-q", "--allow-empty", "-m", tag], root, env)
-        sh(["git", "tag", tag], root, env)
-
-    r["v1_s"] = timed(record, "v1")
-    r["store_after_v1"] = dir_bytes(root / ".git" / "lfs") + dir_bytes(root / ".git" / "objects")
-    r["same_s"] = timed(record, "same")
-    mutate(root, size)
-    r["v2_s"] = timed(record, "v2")
-    r["store_after_v2"] = dir_bytes(root / ".git" / "lfs") + dir_bytes(root / ".git" / "objects")
-    r["restore_s"] = timed(lambda: sh(["git", "checkout", "-q", "v1"], root, env))
-    r["restore_ok"] = big_hash(root) == first_hash
-    return r
+    def stored(self) -> int:
+        return sum(dir_bytes(self.root / p) for p in STORES[self.name])
 
 
-def _git_env() -> dict:
-    import os
+def timed(fn, *args) -> float:
+    start = time.perf_counter()
+    fn(*args)
+    return round(time.perf_counter() - start, 2)
 
-    env = dict(os.environ)
-    env.update(
-        {
-            "GIT_AUTHOR_NAME": "bench",
-            "GIT_AUTHOR_EMAIL": "bench@example.invalid",
-            "GIT_COMMITTER_NAME": "bench",
-            "GIT_COMMITTER_EMAIL": "bench@example.invalid",
-        }
-    )
-    return env
+
+def run_once(name: str, root: Path, size: int, dvc: str) -> dict:
+    root.mkdir()
+    write_content(root, size)
+    tool = Tool(name, root, dvc)
+    tool.setup()
+    original = content_hashes(root)
+    row: dict = {"first_s": timed(tool.record, "v1")}
+    row["stored_first_bytes"] = tool.stored()
+    row["unchanged_s"] = timed(tool.record, "v1-again")
+    before_change = tool.stored()
+    change_content(root, size)
+    row["changed_s"] = timed(tool.record, "v2")
+    row["growth_bytes"] = tool.stored() - before_change
+    row["restore_s"] = timed(tool.restore, "v1")
+    row["restored_by_hash"] = content_hashes(root) == original
+    return row
+
+
+def version(*cmd: str) -> str:
+    return subprocess.run(cmd, capture_output=True, text=True, env=ENV, check=True).stdout.strip()
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--size-mib", type=int, default=1024)
+    ap.add_argument("--size-mib", type=int, default=256)
+    ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--out", default="results/compare.json")
-    ap.add_argument("--dvc", default=shutil.which("dvc") or "dvc")
-    ap.add_argument("--skip", nargs="*", default=[], choices=["ledger", "dvc", "git-lfs"])
+    ap.add_argument("--dvc", default=shutil.which("dvc") or str(Path.home() / ".local/bin/dvc"))
+    ap.add_argument("--note", default="", help="Free text saved in the report.")
     args = ap.parse_args()
     size = args.size_mib * MIB
-    work = Path(tempfile.mkdtemp(prefix="ledger-compare-"))
-    runners = {
-        "ledger": lambda d: run_ledger(d, size),
-        "dvc": lambda d: run_dvc(d, size, args.dvc),
-        "git-lfs": lambda d: run_git_lfs(d, size),
+    versions = {
+        "ledger": f"{ledger.__version__} ({version('git', 'rev-parse', '--short', 'HEAD')})",
+        "dvc": version(args.dvc, "--version"),
+        "git-lfs": version("git", "lfs", "version"),
+        "git": version("git", "--version"),
+        "python": platform.python_version(),
     }
-    results = []
+
+    names = list(STORES)
+    samples: dict[str, list[dict]] = {n: [] for n in names}
+    work = Path(tempfile.mkdtemp(prefix="ledger-compare-"))
     try:
-        for name, runner in runners.items():
-            if name in args.skip:
-                continue
-            d = work / name
-            d.mkdir()
-            print(f"preparing {name} ...", flush=True)
-            write_content(d, size)
-            try:
-                r = runner(d)
-            except Exception as exc:  # noqa: BLE001
-                r = {"tool": name, "error": str(exc)[:2000]}
-            r["growth_bytes"] = r.get("store_after_v2", 0) - r.get("store_after_v1", 0)
-            r["growth_pct_of_big_file"] = round(100 * r["growth_bytes"] / size, 2)
-            print(json.dumps(r), flush=True)
-            results.append(r)
-            shutil.rmtree(d, ignore_errors=True)
+        for rep in range(args.repeats):
+            shift = rep % len(names)
+            for name in names[shift:] + names[:shift]:
+                root = work / f"{name}-{rep}"
+                row = run_once(name, root, size, args.dvc)
+                remove_tree(root)
+                samples[name].append(row)
+                print(rep, name, json.dumps(row), flush=True)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
-    commit = subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False
-    ).stdout.strip()
+        if work.exists():
+            remove_tree(work)
+
+    summary = {
+        name: {s: statistics.median(r[s] for r in rows) for s in STEPS}
+        | {k: rows[-1][k] for k in ("stored_first_bytes", "growth_bytes")}
+        | {"all_restored_by_hash": all(r["restored_by_hash"] for r in rows)}
+        for name, rows in samples.items()
+    }
     report = {
         "date": time.strftime("%Y-%m-%d"),
-        "commit": commit,
-        "python": platform.python_version(),
-        "numpy": np.__version__,
-        "git": subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.strip(),
+        "versions": versions,
         "os": platform.platform(),
         "cpu": platform.processor() or platform.machine(),
-        "content": {
-            "big_file_bytes": size,
-            "small_files": SMALL_FILES,
-            "small_file_bytes": SMALL_SIZE,
-            "change": "1% contiguous block of big.bin, one small file, one config key",
-        },
-        "command": " ".join(["python", *sys.argv]),
-        "tools": results,
+        "note": args.note,
+        "content": f"{args.size_mib} MiB random file, {SMALL_FILES} x 16 KiB random, config.yaml",
+        "change": "1% block of the large file, one small file, one config key",
+        "command": "python " + " ".join(sys.argv),
+        "median": summary,
+        "samples": samples,
     }
-    Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
+    Path(args.out).write_text(json.dumps(report, indent=2) + "\n", newline="\n")
     print(f"wrote {args.out}")
 
 
