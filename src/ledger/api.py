@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any
 from ledger import chunking, configdiff, environment
 from ledger.db import LedgerDB
 from ledger.models import AXES, AxisRecord, Entry, Snapshot
-from ledger.store import ObjectStore, hash_file
+from ledger.store import ContentMismatch, ObjectStore, hash_file
 
 LEDGER_DIR = ".ledger"
 _SKIP_DIRS = {".ledger", ".git", "__pycache__"}
@@ -190,19 +191,35 @@ class Ledger:
         """
         if self.store.has(digest) or self.db.has_recipe(digest):
             return
+        changed = LedgerError(
+            f"{abs_file} changed while it was being snapshotted; nothing was recorded. "
+            "Run the snapshot again once the file is no longer being written"
+        )
         if size < chunking.CHUNK_THRESHOLD:
-            self.store.put_file(abs_file)
+            try:
+                stored = self.store.put_file(abs_file)
+            except ContentMismatch:
+                raise changed from None
+            if stored.hash != digest:
+                raise changed
             return
         recipe: list[tuple[str, int]] = []
+        hasher = hashlib.sha256()
         with open(abs_file, "rb") as fh:
             for _offset, data in chunking.iter_chunks(fh):
-                stored = self.store.put_bytes(data)
-                recipe.append((stored.hash, stored.size))
+                hasher.update(data)
+                chunk = self.store.put_bytes(data)
+                recipe.append((chunk.hash, chunk.size))
+        if hasher.hexdigest() != digest:
+            raise changed
         self.db.put_recipe(digest, recipe)
 
-    def _restore_file(self, digest: str, target: Path) -> None:
+    def _iter_content(self, digest: str) -> Iterator[bytes]:
+        """Blocks of a stored file, whole or reassembled from its chunks."""
         if self.store.has(digest):
-            self.store.get_to(digest, target)
+            with self.store.open(digest) as src:
+                while block := src.read(1 << 20):
+                    yield block
             return
         recipe = self.db.recipe(digest)
         if not recipe:
@@ -210,22 +227,33 @@ class Ledger:
                 f"object {digest[:12]} is missing from {self.store.root} and has no chunk "
                 "recipe; the store may have been deleted or copied without .ledger/ledger.db"
             )
+        for chunk_hash, _size in recipe:
+            yield self.store.get_bytes(chunk_hash)
+
+    def _restore_file(self, digest: str, target: Path) -> None:
+        """Write a stored file to ``target``, replacing it only once the hash checks out."""
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".ledger-tmp")
-        with open(tmp, "wb") as out:
-            for chunk_hash, _size in recipe:
-                with self.store.open(chunk_hash) as src:
-                    out.write(src.read())
-        os.replace(tmp, target)
+        hasher = hashlib.sha256()
+        try:
+            with open(tmp, "wb") as out:
+                for block in self._iter_content(digest):
+                    hasher.update(block)
+                    out.write(block)
+            if hasher.hexdigest() != digest:
+                raise LedgerError(
+                    f"stored content for {target.name} ({digest[:12]}) is corrupt; {target} was "
+                    "left as it was. Restore .ledger/objects/ from a backup"
+                )
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
 
     def read_bytes(self, digest: str) -> bytes:
         """Content of a stored file, whole or reassembled from chunks."""
-        if self.store.has(digest):
-            return self.store.get_bytes(digest)
-        recipe = self.db.recipe(digest)
-        if not recipe:
-            raise KeyError(f"object {digest[:12]} is not in the store")
-        return b"".join(self.store.get_bytes(h) for h, _ in recipe)
+        return b"".join(self._iter_content(digest))
 
     def storage_bytes(self) -> int:
         return self.store.stats()["bytes"]

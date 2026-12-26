@@ -34,6 +34,10 @@ def hash_file(path: Path | str) -> str:
         return hashlib.file_digest(fh, ALGORITHM).hexdigest()
 
 
+class ContentMismatch(Exception):
+    """Bytes read do not hash to the digest they were expected to have."""
+
+
 @dataclass(frozen=True)
 class Stored:
     """Result of putting content in the store."""
@@ -74,7 +78,18 @@ class ObjectStore:
         size = path.stat().st_size
         if self.has(digest):
             return Stored(digest, size, new=False)
-        self._write_atomic(digest, lambda out: _copy(path, out))
+
+        def copy_checked(out: BinaryIO) -> None:
+            # The file is read twice (hash, then copy); it may change in between.
+            hasher = hashlib.sha256()
+            with open(path, "rb") as src:
+                while block := src.read(_BUF):
+                    hasher.update(block)
+                    out.write(block)
+            if hasher.hexdigest() != digest:
+                raise ContentMismatch(f"{path} changed while it was being stored")
+
+        self._write_atomic(digest, copy_checked)
         return Stored(digest, size, new=True)
 
     def _write_atomic(self, digest: str, writer) -> None:
@@ -129,8 +144,3 @@ class ObjectStore:
             count += 1
             total += self.path_for(digest).stat().st_size
         return {"objects": count, "bytes": total}
-
-
-def _copy(path: Path, out: BinaryIO) -> None:
-    with open(path, "rb") as src:
-        shutil.copyfileobj(src, out, _BUF)
