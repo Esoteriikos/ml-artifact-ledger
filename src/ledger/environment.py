@@ -5,7 +5,6 @@ from __future__ import annotations
 import platform
 import socket
 import subprocess
-import sys
 from importlib import metadata
 from pathlib import Path
 
@@ -71,7 +70,7 @@ def cpu_description() -> str:
 def capture(root: Path) -> Environment:
     commit, branch, dirty = git_state(root)
     return Environment(
-        python_version=platform.python_version(),
+        python_version=python_version(),
         packages=installed_packages(),
         os=platform.platform(),
         cpu=cpu_description(),
@@ -82,5 +81,5 @@ def capture(root: Path) -> Environment:
     )
 
 
-def python_executable() -> str:
-    return sys.executable
+def python_version() -> str:
+    return platform.python_version()
