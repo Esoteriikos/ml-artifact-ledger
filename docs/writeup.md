@@ -12,7 +12,7 @@ All numbers are from one run of the `benchmark` workflow on GitHub Actions `ubun
 
 ## Storage and speed against DVC and git-lfs
 
-One 1 GiB file, 200 files of 16 KiB and a config. Seconds are the median of three runs, with the range in brackets.
+One 1 GiB file, 200 files of 16 KiB and a config. The change is a 1% block of the large file, one small file and one config key. Seconds are the median of three runs, with the range in brackets.
 
 | Step | DVC 3.68.0 | git-lfs 3.8.1 | This project |
 |---|---|---|---|
@@ -23,11 +23,9 @@ One 1 GiB file, 200 files of 16 KiB and a config. Seconds are the median of thre
 | Store size after first record | 1,027.1 MiB | 1,027.2 MiB | 1,027.6 MiB |
 | Store growth after the change | 1,024.0 MiB | 1,024.0 MiB | 13.6 MiB |
 
-**Storage is the win.** After a 1% change the store grows by 13.6 MiB, against a second full copy.
+After that change the store grows by 13.6 MiB, against a second full copy for DVC and git-lfs.
 
-**Speed is the cost.** Recording a new or changed large file takes longer than with either (6.07 s against 2.28 and 1.87; 2.50 s against 2.15 and 1.81). Restoring takes 8 times as long as with DVC. Recording again with nothing changed takes 0.18 s, between git-lfs and DVC. Recording computes a hash for the file and for each chunk, and looks for chunk boundaries. Restoring opens hundreds of chunk files and checks the result.
-
-**The saving depends on the shape of the change.** Edits in one place cost about their own size. Edits spread over the whole file touch most chunks:
+Single bytes changed all over the 1 GiB file, as the opposite of one block:
 
 | Change to a 1 GiB file | Whole-file store | Chunked store |
 |---|---|---|
@@ -49,11 +47,9 @@ For each there are 40 honest records, and 80 wrong ones that hide a change: lear
 | Spread of 3 rebuilds | 40/40, 0/80 | 40/40, 0/80 | 40/40, 42/80 |
 | Spread of 5 rebuilds | 40/40, 0/80 | 40/40, 0/80 | 40/40, 47/80 |
 
-Comparing bytes rejects every honest record as soon as rounding differs. A tolerance of 1e-3 is right for the first two kinds and rejects every honest record of the third; 1e-1 is loose enough for the third and then accepts most wrong records everywhere. The spread of three rebuilds never rejected an honest record, and caught every wrong one in the first two kinds. When training is unseeded it accepted 42 of 80 wrong ones: a change that moves the weights less than chance does cannot be seen by looking at the weights. Five rebuilds do not help, since they measure the same noise better and do not make it smaller. The remedy is to record the seed.
+Comparing bytes rejects every honest record as soon as rounding differs. A tolerance of 1e-3 separates honest from wrong in the first two kinds, and 1e-1 accepts most wrong records in all three. The spread of three rebuilds accepted every honest record in all three kinds and caught every wrong one in the first two. For unseeded training the outcome depends on the change:
 
-Wrong records accepted by the rule with three rebuilds when training is unseeded, by kind of change, out of 10:
-
-| Change | Accepted |
+| Change, unseeded training, 3 rebuilds | Wrong records accepted, of 10 |
 |---|---|
 | Learning rate +10% | 0 |
 | Learning rate +1% | 10 |
@@ -83,7 +79,7 @@ In a container, `verify` took 10.3 s for a small numpy script with 4 recorded pa
 | Gc, nothing to remove | 176 |
 | Check | 2,115 |
 
-The files take 23 MiB and the database 353 MiB, because each snapshot lists all of its files. That is 370 bytes for each file in each snapshot, whether it changed or not. For folders with very many small files the database outgrows the data; packing them into fewer files avoids that.
+The files take 23 MiB and the database 353 MiB, which is 370 bytes for each file in each snapshot.
 
 ## Is it safe?
 
@@ -107,18 +103,12 @@ The first version of this test passed with a collector that was wrong on purpose
 - **Dropping the flush to disk to record faster.** Storing 16 small files at a time made it cost nothing measurable.
 - **Timing on a laptop.** The same step varied by a factor of three with other load.
 
-## Limits
+## Requirements and safe use
 
-- `verify` can only be as sharp as training is repeatable. If rebuilds differ by more than a mistake does, the mistake is hidden. Record the seed.
-- A pickle can only be compared byte by byte. The scikit-learn adapter writes the numbers beside it for this reason.
-- A GPU driver is not part of the environment that is recorded or rebuilt, and containers are started without a GPU.
+- Python 3.12 or newer. `ledger verify` needs Docker, unless `--here` is given.
+- Record the seed of a training run, so that `verify` can compare its weights closely.
 - `verify` runs the command in the snapshot. For snapshots pulled from other people, use the container and not `--here`.
-- Crash tests end processes. They do not cut the power, and rely on the disk doing what a flush asks.
-- The writers in the S3 test are processes on one machine, talking to MinIO. MinIO is no longer maintained; its last release is built from source for the test. AWS itself was not used.
-- Leases assume that a request arrives within 6 minutes of being sent, which the client's timeouts ensure. A collector whose process is suspended between its last check and sending a deletion breaks that assumption. A versioned bucket makes such a loss recoverable.
-- Pushes and collections wait for each other. A collector that runs without a pause can hold up pushes: the same test with eight writers took between 19 and 121 seconds, depending on who got the lease first.
-- Host names, package lists and commands are part of a snapshot, so pushing one shares them.
-- One path per axis, a file or a folder, inside the directory that holds `.ledger/`.
-- File permissions are not recorded, and symlinked files are stored as their content.
-- Tags are labels and not unique. A tag means the newest snapshot that has it.
-- Files under 8 MiB are stored whole, so a changed small file costs its full size.
+- A pushed snapshot includes the host name, the package list and the command.
+- The S3 service must support `If-None-Match` on uploads, SHA-256 checksums, and listings that include every finished write.
+- Turn on versioning for the bucket if `ledger remote gc` runs on a machine that may be suspended while it works.
+- Data, model, config and code are each one file or folder inside the directory that holds `.ledger/`.

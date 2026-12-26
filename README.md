@@ -129,7 +129,7 @@ Every number comes from a JSON file in [`results/`](results), written by the com
 
 `uv run python results/compare_bench.py --size-mib 1024 --repeats 3`. One 1 GiB random file, 200 random files of 16 KiB and one YAML config. The change is a 1% block of the large file, one small file and one config key.
 
-| | DVC 3.68.0 | git-lfs 3.8.1 | This project | Commit |
+| Measure | DVC 3.68.0 | git-lfs 3.8.1 | This project | Commit |
 |---|---|---|---|---|
 | Store growth | 1,024.0 MiB | 1,024.0 MiB | **13.6 MiB** | `e8bc9a1` |
 
@@ -155,12 +155,12 @@ Every number comes from a JSON file in [`results/`](results), written by the com
 | Claim | How it is tested, on every push |
 |---|---|
 | `gc` never removes a file a snapshot needs | Random sequences of edits, snapshots, deletions and collections, checked after every step |
-| A killed process leaves a sound ledger | A process is ended before every single write of `snapshot`, `checkout`, `delete` and `gc` |
+| A killed process leaves a sound ledger | On Linux, a process is ended before every single write of `snapshot`, `checkout`, `delete` and `gc` |
 | Writers to one S3 bucket do not disturb each other | Eight processes push while another deletes and collects, against MinIO; and 320 random orders of single requests |
 
 The collection and request-order tests each have a counterpart with the safeguard taken out, which must fail.
 
-[docs/writeup.md](docs/writeup.md) has the timings, two more kinds of training, the trade-offs and what was rejected.
+[docs/writeup.md](docs/writeup.md) has the timings, two more kinds of training, how commands scale, what was rejected, and what is needed to use it safely.
 
 ## Design
 
