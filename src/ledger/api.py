@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ledger import environment
+from ledger import configdiff, environment
 from ledger.db import LedgerDB
 from ledger.models import AXES, AxisRecord, Entry, Snapshot
 from ledger.store import ObjectStore
@@ -243,7 +243,33 @@ class Ledger:
         result["same"] = (
             not result["added"] and not result["removed"] and not result["changed_files"]
         )
+        if axis == "config":
+            result["keys"], result["parse_errors"] = self._diff_config_keys(result["changed_files"])
         return result
+
+    def _diff_config_keys(
+        self, changed: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+        """Key-level changes for every changed config file we can parse."""
+        keys: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        for c in changed:
+            path = c["path"]
+            suffix = Path(path).suffix.lower()
+            if suffix not in configdiff.SUPPORTED_SUFFIXES:
+                continue
+            try:
+                changes = configdiff.diff_config_text(
+                    self.store.get_bytes(c["a"]["hash"]),
+                    self.store.get_bytes(c["b"]["hash"]),
+                    suffix,
+                    file=path,
+                )
+            except (configdiff.ConfigParseError, UnicodeDecodeError) as exc:
+                errors.append({"file": path, "error": str(exc)})
+                continue
+            keys.extend(k.to_dict() for k in changes)
+        return keys, errors
 
     # ----- checkout --------------------------------------------------------
 

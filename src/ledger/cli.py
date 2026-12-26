@@ -229,7 +229,9 @@ def _render_diff(d: dict[str, Any]) -> str:
         for name, ver in pk["changed"].items():
             lines.append(f"  ~ package {name} {ver['a']} -> {ver['b']}")
     if d["tags"]["added"] or d["tags"]["removed"]:
-        lines.append(f"tags    +{d['tags']['added']} -{d['tags']['removed']}")
+        plus = " ".join("+" + t for t in d["tags"]["added"])
+        minus = " ".join("-" + t for t in d["tags"]["removed"])
+        lines.append(f"{'tags':<7} {'':<28} {' '.join(x for x in (plus, minus) if x)}")
     return "\n".join(lines)
 
 
