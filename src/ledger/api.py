@@ -6,7 +6,9 @@ import contextlib
 import hashlib
 import json
 import os
+from collections import deque
 from collections.abc import Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +20,7 @@ from ledger.models import AXES, AxisRecord, Entry, Snapshot
 from ledger.store import ContentMismatch, ObjectStore, hash_file
 
 LEDGER_DIR = ".ledger"
+READ_AHEAD = 8
 _SKIP_DIRS = {".ledger", ".git", "__pycache__"}
 
 
@@ -227,8 +230,20 @@ class Ledger:
                 f"object {digest[:12]} is missing from {self.store.root} and has no chunk "
                 "recipe; the store may have been deleted or copied without .ledger/ledger.db"
             )
-        for chunk_hash, _size in recipe:
-            yield self.store.get_bytes(chunk_hash)
+        # Opening a file is the slow part of reading a 1 MiB chunk when a virus scanner
+        # checks each open. Read ahead in threads, holding at most READ_AHEAD chunks.
+        pending: deque[Future[bytes]] = deque()
+        with ThreadPoolExecutor(max_workers=READ_AHEAD) as pool:
+            try:
+                for chunk_hash, _size in recipe:
+                    pending.append(pool.submit(self.store.get_bytes, chunk_hash))
+                    if len(pending) >= READ_AHEAD:
+                        yield pending.popleft().result()
+                while pending:
+                    yield pending.popleft().result()
+            finally:
+                for future in pending:
+                    future.cancel()
 
     def _restore_file(self, digest: str, target: Path) -> None:
         """Write a stored file to ``target``, replacing it only once the hash checks out."""
