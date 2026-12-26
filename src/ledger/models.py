@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-AXES = ("data", "model", "config")
+AXES = ("data", "model", "config", "code")
+INPUT_AXES = ("data", "config", "code")
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,20 @@ class Environment:
 
 
 @dataclass
+class Run:
+    """The command that turned a snapshot's inputs into its model."""
+
+    command: list[str]
+    env: dict[str, str]  # environment variables the run depended on
+    duration_s: float
+    local_packages: list[str]  # installed from a folder or URL, so no index has them
+    changed_inputs: list[str]  # axes the command itself modified while running
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class Snapshot:
     id: str
     created_at: str
@@ -54,6 +69,7 @@ class Snapshot:
     tags: list[str]
     environment: Environment
     axes: dict[str, AxisRecord] = field(default_factory=dict)
+    run: Run | None = None
 
     @property
     def short_id(self) -> str:
@@ -68,4 +84,5 @@ class Snapshot:
             "tags": list(self.tags),
             "environment": self.environment.to_dict(),
             "axes": {k: asdict(v) for k, v in self.axes.items()},
+            "run": self.run.to_dict() if self.run else None,
         }

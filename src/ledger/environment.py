@@ -26,6 +26,15 @@ def installed_packages() -> dict[str, str]:
     return dict(sorted(out.items()))
 
 
+def local_packages() -> list[str]:
+    """Distributions installed from a folder, archive or repository, not from an index."""
+    return sorted(
+        dist.metadata["Name"].lower()
+        for dist in metadata.distributions()
+        if dist.metadata["Name"] and dist.read_text("direct_url.json")
+    )
+
+
 def _git(root: Path, *args: str) -> str | None:
     try:
         proc = subprocess.run(

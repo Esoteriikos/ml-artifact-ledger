@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
-from ledger.models import AxisRecord, Entry, Environment, Snapshot
+from ledger.models import AxisRecord, Entry, Environment, Run, Snapshot
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -33,7 +34,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
 );
 CREATE TABLE IF NOT EXISTS axes (
     snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
-    axis        TEXT NOT NULL CHECK (axis IN ('data', 'model', 'config')),
+    axis        TEXT NOT NULL CHECK (axis IN ('data', 'model', 'config', 'code')),
     root        TEXT NOT NULL,
     kind        TEXT NOT NULL CHECK (kind IN ('file', 'dir')),
     hash        TEXT NOT NULL,
@@ -59,6 +60,10 @@ CREATE TABLE IF NOT EXISTS chunks (
     PRIMARY KEY (file_hash, idx)
 );
 CREATE INDEX IF NOT EXISTS chunks_chunk ON chunks(chunk_hash);
+CREATE TABLE IF NOT EXISTS runs (
+    snapshot_id TEXT PRIMARY KEY REFERENCES snapshots(id),
+    record      TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS seen_files (
     path      TEXT PRIMARY KEY,
     signature TEXT NOT NULL,
@@ -82,11 +87,46 @@ class LedgerDB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
+        self._migrate()
         with self.conn:
             self.conn.executescript(_SCHEMA)
             self.conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
+            )
+
+    def _migrate(self) -> None:
+        """Bring a ledger written by an older version up to date, or refuse a newer one."""
+        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'").fetchone():
+            return
+        row = self.conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        version = int(row["value"]) if row else SCHEMA_VERSION
+        if version > SCHEMA_VERSION:
+            self.conn.close()
+            raise RuntimeError(
+                f"{self.path} was written by a newer version of ml-artifact-ledger "
+                f"(schema {version}, this one reads {SCHEMA_VERSION}); upgrade the package"
+            )
+        if version < 3:  # the axes table did not allow a code axis
+            self.conn.executescript(
+                """BEGIN IMMEDIATE;
+                   ALTER TABLE axes RENAME TO axes_old;
+                   DROP INDEX IF EXISTS axes_hash;
+                   CREATE TABLE axes (
+                       snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
+                       axis        TEXT NOT NULL
+                                   CHECK (axis IN ('data', 'model', 'config', 'code')),
+                       root        TEXT NOT NULL,
+                       kind        TEXT NOT NULL CHECK (kind IN ('file', 'dir')),
+                       hash        TEXT NOT NULL,
+                       files       INTEGER NOT NULL,
+                       bytes       INTEGER NOT NULL,
+                       PRIMARY KEY (snapshot_id, axis)
+                   );
+                   INSERT INTO axes SELECT * FROM axes_old;
+                   DROP TABLE axes_old;
+                   UPDATE meta SET value = '3' WHERE key = 'schema_version';
+                   COMMIT;"""
             )
 
     def close(self) -> None:
@@ -106,9 +146,23 @@ class LedgerDB:
 
     # ----- write -----------------------------------------------------------
 
+    @contextlib.contextmanager
+    def writing(self) -> Iterator[None]:
+        """Hold the write lock from the first read on, so nothing changes in between."""
+        if self.conn.in_transaction:  # already inside one
+            yield
+            return
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.conn.rollback()
+            raise
+        self.conn.commit()
+
     def insert(self, snap: Snapshot, entries: list[Entry]) -> None:
         env = snap.environment
-        with self.conn:
+        with self.writing():
             self.conn.execute(
                 """INSERT INTO snapshots
                    (id, created_at, parent, message, tags, git_commit, git_branch, git_dirty,
@@ -141,6 +195,10 @@ class LedgerDB:
                 "INSERT INTO entries VALUES (?,?,?,?,?)",
                 [(snap.id, e.axis, e.path, e.hash, e.size) for e in entries],
             )
+            if snap.run:
+                self.conn.execute(
+                    "INSERT INTO runs VALUES (?,?)", (snap.id, json.dumps(snap.run.to_dict()))
+                )
             self.conn.execute(
                 "INSERT INTO meta(key, value) VALUES ('head', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -291,6 +349,9 @@ class LedgerDB:
                 "SELECT * FROM axes WHERE snapshot_id = ? ORDER BY axis", (row["id"],)
             )
         }
+        run = self.conn.execute(
+            "SELECT record FROM runs WHERE snapshot_id = ?", (row["id"],)
+        ).fetchone()
         return Snapshot(
             id=row["id"],
             created_at=row["created_at"],
@@ -299,4 +360,5 @@ class LedgerDB:
             tags=json.loads(row["tags"]),
             environment=env,
             axes=axes,
+            run=Run(**json.loads(run["record"])) if run else None,
         )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from ledger.models import AXES, Snapshot
 def _open(root: str | None) -> Ledger:
     try:
         return Ledger.find(root)
-    except LedgerError as exc:
+    except (LedgerError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from None
 
 
@@ -58,6 +59,7 @@ def init(directory: str) -> None:
 @click.option("--data", type=click.Path(exists=True), help="Data file or directory.")
 @click.option("--model", type=click.Path(exists=True), help="Model weights file or directory.")
 @click.option("--config", type=click.Path(exists=True), help="Config file (YAML, JSON or TOML).")
+@click.option("--code", type=click.Path(exists=True), help="Source file or directory.")
 @click.option("--tag", "-t", multiple=True, help="Tag; repeatable. `ledger diff` accepts tags.")
 @click.option("--message", "-m", default=None, help="Free-text note.")
 @click.option("--rehash", is_flag=True, help="Read every file, even ones that look unchanged.")
@@ -68,6 +70,7 @@ def snapshot(
     data: str | None,
     model: str | None,
     config: str | None,
+    code: str | None,
     tag: tuple[str, ...],
     message: str | None,
     rehash: bool,
@@ -76,13 +79,56 @@ def snapshot(
     """Record the current data, model and config together with code and environment."""
     led = _open(root)
     try:
-        sid = led.snapshot(data, model, config, tags=tag, message=message, rehash=rehash)
+        sid = led.snapshot(data, model, config, tags=tag, message=message, rehash=rehash, code=code)
     except LedgerError as exc:
         raise click.ClickException(str(exc)) from None
     snap = led.get(sid)
     if as_json:
         click.echo(json.dumps(snap.to_dict(), indent=2))
         return
+    _print_recorded(snap)
+
+
+@main.command(context_settings={"ignore_unknown_options": True})
+@click.option("--model", required=True, type=click.Path(), help="What the command writes.")
+@click.option("--data", type=click.Path(exists=True), help="Data the command reads.")
+@click.option("--config", type=click.Path(exists=True), help="Config the command reads.")
+@click.option("--code", type=click.Path(exists=True), help="Source file or directory.")
+@click.option("--env", multiple=True, help="Environment variable to record by name; repeatable.")
+@click.option("--tag", "-t", multiple=True, help="Tag; repeatable.")
+@click.option("--message", "-m", default=None, help="Free-text note.")
+@click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
+@click.pass_obj
+def run(
+    root: str | None,
+    model: str,
+    data: str | None,
+    config: str | None,
+    code: str | None,
+    env: tuple[str, ...],
+    tag: tuple[str, ...],
+    message: str | None,
+    command: tuple[str, ...],
+) -> None:
+    """Run COMMAND and record it with its inputs and output, ready for `ledger verify`.
+
+    Example: ledger run --data data --config c.yaml --code train.py --model out -- python train.py
+    """
+    led = _open(root)
+    try:
+        sid = led.run(command, model, data, config, code, tag, message, env)
+    except LedgerError as exc:
+        raise click.ClickException(str(exc)) from None
+    snap = led.get(sid)
+    _print_recorded(snap)
+    if snap.run and snap.run.changed_inputs:
+        click.echo(
+            f"  note    the command changed its own inputs: {', '.join(snap.run.changed_inputs)}. "
+            "The snapshot holds them as they were before the run"
+        )
+
+
+def _print_recorded(snap: Snapshot) -> None:
     click.echo(f"snapshot {snap.short_id}")
     for axis in AXES:
         rec = snap.axes.get(axis)
@@ -93,8 +139,10 @@ def snapshot(
             )
     env = snap.environment
     commit = (env.git_commit or "no git")[:12] + (" (dirty)" if env.git_dirty else "")
-    click.echo(f"  code    {commit}")
+    click.echo(f"  git     {commit}")
     click.echo(f"  python  {env.python_version}, {len(env.packages)} packages")
+    if snap.run:
+        click.echo(f"  command {shlex.join(snap.run.command)} ({snap.run.duration_s:.1f} s)")
     if snap.tags:
         click.echo(f"  tags    {', '.join(snap.tags)}")
 
@@ -121,7 +169,7 @@ def _print_log_line(s: Snapshot) -> None:
     axes = " ".join(f"{a}={s.axes[a].hash[:8]}" for a in AXES if a in s.axes)
     tags = f"  [{', '.join(s.tags)}]" if s.tags else ""
     commit = (s.environment.git_commit or "-")[:8]
-    click.echo(f"{s.short_id}  {s.created_at}  code={commit}  {axes}{tags}")
+    click.echo(f"{s.short_id}  {s.created_at}  git={commit}  {axes}{tags}")
     if s.message:
         click.echo(f"    {s.message}")
 
@@ -152,9 +200,11 @@ def show(root: str | None, ref: str, as_json: bool) -> None:
         click.echo(f"message  {snap.message}")
     env = snap.environment
     click.echo(
-        f"code     {env.git_commit or '-'} branch={env.git_branch or '-'} dirty={env.git_dirty}"
+        f"git      {env.git_commit or '-'} branch={env.git_branch or '-'} dirty={env.git_dirty}"
     )
     click.echo(f"python   {env.python_version}  packages={len(env.packages)}")
+    if snap.run:
+        click.echo(f"command  {shlex.join(snap.run.command)} ({snap.run.duration_s:.1f} s)")
     click.echo(f"os       {env.os}")
     click.echo(f"cpu      {env.cpu}")
     for axis in AXES:

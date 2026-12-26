@@ -6,9 +6,11 @@ import contextlib
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import time
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -17,7 +19,7 @@ from typing import Any
 
 from ledger import chunking, configdiff, environment
 from ledger.db import LedgerDB
-from ledger.models import AXES, AxisRecord, Entry, Snapshot
+from ledger.models import AXES, AxisRecord, Entry, Environment, Run, Snapshot
 from ledger.store import ObjectStore, Stored, hash_file
 
 LEDGER_DIR = ".ledger"
@@ -25,6 +27,15 @@ READ_AHEAD = 8
 WORKERS = min(8, os.cpu_count() or 1)
 SETTLED_NS = 2_000_000_000  # coarsest common file timestamp (FAT) is 2 seconds
 _SKIP_DIRS = {".ledger", ".git", "__pycache__"}
+_SKIP_CODE_DIRS = {".venv", "venv", "node_modules", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+# Settings that change numeric results. Recorded with every run when they are set.
+RUN_ENV = (
+    "PYTHONHASHSEED",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "CUBLAS_WORKSPACE_CONFIG",
+)
 
 
 class LedgerError(Exception):
@@ -107,23 +118,91 @@ class Ledger:
         tags: Iterable[str] | None = None,
         message: str | None = None,
         rehash: bool = False,
+        code: Path | str | None = None,
     ) -> str:
-        """Record data, model and config files plus code commit and environment.
+        """Record data, model, config and code files plus the git commit and environment.
 
         Returns the new snapshot id. The user's files are only read, never moved.
         A file whose size and times match its last snapshot is not read again;
         ``rehash`` reads every file regardless.
         """
-        given = {"data": data, "model": model, "config": config}
+        given = {"data": data, "model": model, "config": config, "code": code}
         given = {k: v for k, v in given.items() if v is not None}
         if not given:
-            raise LedgerError("nothing to snapshot: pass at least one of data=, model=, config=")
+            raise LedgerError(
+                "nothing to snapshot: pass at least one of data=, model=, config=, code="
+            )
+        axes, entries = self._record_axes(given, given, rehash)
+        return self._save(axes, entries, tags, message, environment.capture(self.root))
 
+    def run(
+        self,
+        command: Sequence[str],
+        model: Path | str,
+        data: Path | str | None = None,
+        config: Path | str | None = None,
+        code: Path | str | None = None,
+        tags: Iterable[str] | None = None,
+        message: str | None = None,
+        env: Iterable[str] = (),
+    ) -> str:
+        """Run ``command`` from the ledger root and record it with its inputs and output.
+
+        Inputs are recorded before the command starts, so the snapshot holds what the
+        command read even if it changes them. ``env`` names extra environment variables
+        the run depends on; their values are stored, so never name a secret.
+        ``python`` means the interpreter running this library, whose packages are the
+        ones recorded. Nothing is recorded if the command fails.
+        """
+        command = list(command)
+        if not command:
+            raise LedgerError("no command given; put it after `--`, as in `-- python train.py`")
+        if Path(command[0]).stem.lower() in ("python", "python3") or command[0] == sys.executable:
+            command[0] = "python"
+        given = {"data": data, "config": config, "code": code}
+        inputs = {k: v for k, v in given.items() if v is not None}
+        state = environment.capture(self.root)
+        axes, entries = self._record_axes(inputs, given | {"model": model})
+
+        started = time.perf_counter()
+        argv = [sys.executable, *command[1:]] if command[0] == "python" else command
+        try:
+            code_returned = subprocess.run(argv, cwd=self.root, check=False).returncode
+        except OSError as exc:
+            raise LedgerError(f"could not start {command[0]!r}: {exc}") from None
+        duration = time.perf_counter() - started
+        if code_returned:
+            raise LedgerError(f"the command exited with code {code_returned}; nothing was recorded")
+
+        after, _ = self._record_axes(inputs, given | {"model": model})
+        out_axes, out_entries = self._record_axes({"model": model}, given | {"model": model})
+        run = Run(
+            command=command,
+            env={k: os.environ[k] for k in sorted({*RUN_ENV, *env}) if k in os.environ},
+            duration_s=round(duration, 3),
+            local_packages=environment.local_packages(),
+            changed_inputs=[k for k in axes if after[k].hash != axes[k].hash],
+        )
+        return self._save(axes | out_axes, entries + out_entries, tags, message, state, run)
+
+    def _record_axes(
+        self,
+        wanted: Mapping[str, Path | str],
+        all_axes: Mapping[str, Path | str | None],
+        rehash: bool = False,
+    ) -> tuple[dict[str, AxisRecord], list[Entry]]:
+        """Store the files of each axis in ``wanted``.
+
+        A code folder often contains the other axes, so their paths are left out of it.
+        """
         entries: list[Entry] = []
         axes: dict[str, AxisRecord] = {}
         seen: list[tuple[str, str, str]] = []
-        for axis, raw in given.items():
+        others = {(self.root / p).resolve() for k, p in all_axes.items() if p and k != "code"}
+        for axis, raw in wanted.items():
             rel_root, kind, files = self._collect(axis, Path(raw))
+            if axis == "code":
+                files = [f for f in files if not others & {f, *f.parents}]
             axis_entries = [self._record_file(axis, f, seen, rehash) for f in files]
             entries.extend(axis_entries)
             axes[axis] = AxisRecord(
@@ -134,33 +213,38 @@ class Ledger:
                 files=len(axis_entries),
                 bytes=sum(e.size for e in axis_entries),
             )
-
-        env = environment.capture(self.root)
-        created_at = datetime.now(UTC).isoformat(timespec="seconds")
-        parent = self.db.head()
-        tag_list = sorted(set(tags or []))
-        manifest = {
-            "created_at": created_at,
-            "parent": parent,
-            "message": message,
-            "tags": tag_list,
-            "axes": {k: v.hash for k, v in axes.items()},
-            "environment": env.to_dict(),
-        }
-        snap_id = hashlib.sha256(
-            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-        snap = Snapshot(
-            id=snap_id,
-            created_at=created_at,
-            parent=parent,
-            message=message,
-            tags=tag_list,
-            environment=env,
-            axes=axes,
-        )
-        self.db.insert(snap, entries)
         self.db.remember_files(seen)
+        return axes, entries
+
+    def _save(
+        self,
+        axes: dict[str, AxisRecord],
+        entries: list[Entry],
+        tags: Iterable[str] | None,
+        message: str | None,
+        env: Environment,
+        run: Run | None = None,
+    ) -> str:
+        created_at = datetime.now(UTC).isoformat(timespec="seconds")
+        tag_list = sorted(set(tags or []))
+        with self.db.writing():  # the parent must still be the newest when we insert
+            parent = self.db.head()
+            manifest = {
+                "created_at": created_at,
+                "parent": parent,
+                "message": message,
+                "tags": tag_list,
+                "axes": {k: v.hash for k, v in axes.items()},
+                "environment": env.to_dict(),
+            }
+            if run:
+                manifest["run"] = run.to_dict()
+            snap_id = hashlib.sha256(
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            self.db.insert(
+                Snapshot(snap_id, created_at, parent, message, tag_list, env, axes, run), entries
+            )
         return snap_id
 
     def _collect(self, axis: str, path: Path) -> tuple[str, str, list[Path]]:
@@ -178,7 +262,8 @@ class Ledger:
             return rel_root, "file", [abs_path]
         files: list[Path] = []
         for dirpath, dirnames, filenames in os.walk(abs_path):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            skip = _SKIP_DIRS | _SKIP_CODE_DIRS if axis == "code" else _SKIP_DIRS
+            dirnames[:] = sorted(d for d in dirnames if d not in skip)
             files.extend(Path(dirpath) / name for name in sorted(filenames))
         return rel_root, "dir", files
 
@@ -460,7 +545,7 @@ class Ledger:
 
         snapshot_paths = {e.path for e in entries}
         for axis, rec in snap.axes.items():
-            if axis not in wanted or rec.kind != "dir":
+            if axis not in wanted or rec.kind != "dir" or axis == "code":
                 continue
             root_dir = dest / rec.root
             if not root_dir.is_dir():
@@ -525,8 +610,9 @@ def snapshot(
     message: str | None = None,
     root: Path | str | None = None,
     rehash: bool = False,
+    code: Path | str | None = None,
 ) -> str:
-    return Ledger.find(root).snapshot(data, model, config, tags, message, rehash)
+    return Ledger.find(root).snapshot(data, model, config, tags, message, rehash, code)
 
 
 def diff(
