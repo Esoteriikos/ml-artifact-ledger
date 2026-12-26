@@ -14,6 +14,7 @@ from ledger import __version__
 from ledger.api import Ledger, LedgerError
 from ledger.configdiff import ConfigParseError
 from ledger.models import AXES, Snapshot
+from ledger.verify import VerifyError
 
 
 def _open(root: str | None) -> Ledger:
@@ -128,6 +129,77 @@ def run(
         )
 
 
+@main.command()
+@click.argument("ref", default="HEAD")
+@click.option("--here", is_flag=True, help="Use this Python environment, not a container.")
+@click.option("--image", help="Container image to use instead of python:<recorded version>-slim.")
+@click.option(
+    "--requirements",
+    type=click.Path(exists=True, dir_okay=False),
+    help="Install these packages instead of every recorded one.",
+)
+@click.option("--index-url", help="Extra package index, for example a PyTorch one.")
+@click.option("--repeats", default=1, show_default=True, help="Rebuild N times to measure spread.")
+@click.option("--rtol", type=float, help="Accept numbers within this relative distance.")
+@click.option("--ignore", multiple=True, help="Skip PATH or PATH:NAME; wildcards allowed.")
+@click.option("--network", is_flag=True, help="Let the container reach the network.")
+@click.option("--timeout", type=float, help="Give up on a rebuild after this many seconds.")
+@click.option("--keep", is_flag=True, help="Keep the rebuilt folders.")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_obj
+def verify(
+    root: str | None,
+    ref: str,
+    here: bool,
+    image: str | None,
+    requirements: str | None,
+    index_url: str | None,
+    repeats: int,
+    rtol: float | None,
+    ignore: tuple[str, ...],
+    network: bool,
+    timeout: float | None,
+    keep: bool,
+    as_json: bool,
+) -> None:
+    """Rebuild REF's model from its recorded inputs and check it against the record.
+
+    Exits 0 when the rebuild matches, 1 when it does not, 2 when it could not run and
+    3 when reruns differ too much from each other to tell.
+    """
+    led = _open(root)
+    try:
+        report = led.verify(
+            ref,
+            container=not here,
+            image=image,
+            requirements=requirements,
+            index_url=index_url,
+            repeats=repeats,
+            rtol=rtol,
+            ignore=ignore,
+            network=network,
+            timeout=timeout,
+            keep=keep,
+        )
+    except (LedgerError, LookupError, VerifyError) as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(2)
+    if as_json:
+        click.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        times = "once" if report.rebuilds == 1 else f"{report.rebuilds} times"
+        click.echo(f"rebuilt {report.snapshot[:12]} {times} in {report.where}")
+        for r in report.files:
+            click.echo(f"  {r.outcome:<12} {r.path}" + (f"  ({r.detail})" if r.detail else ""))
+        if report.log:
+            click.echo("  | " + "\n  | ".join(report.log.strip().splitlines()[-15:]))
+        for note in report.notes:
+            click.echo(f"  note: {note}")
+        click.echo(f"{report.verdict} ({report.duration_s:.1f} s)")
+    sys.exit({"failed": 2, "inconclusive": 3, "different": 1}.get(report.verdict, 0))
+
+
 def _print_recorded(snap: Snapshot) -> None:
     click.echo(f"snapshot {snap.short_id}")
     for axis in AXES:
@@ -205,6 +277,8 @@ def show(root: str | None, ref: str, as_json: bool) -> None:
     click.echo(f"python   {env.python_version}  packages={len(env.packages)}")
     if snap.run:
         click.echo(f"command  {shlex.join(snap.run.command)} ({snap.run.duration_s:.1f} s)")
+    for past in led.db.verifications(snap.id)[:1]:
+        click.echo(f"verified {past['verdict']} on {past['at']} in {past['where']}")
     click.echo(f"os       {env.os}")
     click.echo(f"cpu      {env.cpu}")
     for axis in AXES:

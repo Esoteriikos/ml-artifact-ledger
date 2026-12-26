@@ -54,3 +54,7 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+  "docker: needs a running Docker daemon (set LEDGER_TEST_DOCKER=1)",
+  "s3: needs an S3 endpoint (set LEDGER_TEST_S3_ENDPOINT)",
+]

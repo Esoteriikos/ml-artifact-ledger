@@ -65,6 +65,13 @@ CREATE TABLE IF NOT EXISTS runs (
     snapshot_id TEXT PRIMARY KEY REFERENCES snapshots(id),
     record      TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS verifications (
+    snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
+    at          TEXT NOT NULL,
+    verdict     TEXT NOT NULL,
+    report      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS verifications_snapshot ON verifications(snapshot_id);
 CREATE TABLE IF NOT EXISTS seen_files (
     path      TEXT PRIMARY KEY,
     signature TEXT NOT NULL,
@@ -205,6 +212,23 @@ class LedgerDB:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (snap.id,),
             )
+
+    # ----- verifications ---------------------------------------------------
+
+    def add_verification(self, snapshot_id: str, at: str, verdict: str, report: dict) -> None:
+        with self.writing():
+            self.conn.execute(
+                "INSERT INTO verifications VALUES (?,?,?,?)",
+                (snapshot_id, at, verdict, json.dumps(report)),
+            )
+
+    def verifications(self, snapshot_id: str) -> list[dict]:
+        """Reports of every attempt to rebuild a snapshot, newest first."""
+        rows = self.conn.execute(
+            "SELECT report FROM verifications WHERE snapshot_id = ? ORDER BY rowid DESC",
+            (snapshot_id,),
+        )
+        return [json.loads(r["report"]) for r in rows]
 
     # ----- unchanged files -------------------------------------------------
 
