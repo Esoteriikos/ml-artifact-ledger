@@ -20,8 +20,9 @@ from ledger import chunking, configdiff, drift, environment, maintenance, schema
 from ledger.db import LedgerDB
 from ledger.drift import DriftReport
 from ledger.locks import Busy, LedgerLock
-from ledger.maintenance import CheckReport, GCReport
+from ledger.maintenance import CheckReport, GCReport, axis_hash
 from ledger.models import AXES, AxisRecord, Entry, Environment, Run, Snapshot
+from ledger.remote import Remote, TransferReport
 from ledger.schema import ConfigSchema
 from ledger.store import ObjectStore, Stored, hash_file
 from ledger.verify import VerifyReport
@@ -312,6 +313,16 @@ class Ledger:
         """Re-read everything the ledger refers to and report what is missing or damaged."""
         with self.lock.shared():
             return maintenance.check(self)
+
+    # ----- sharing ---------------------------------------------------------
+
+    def push(self, remote: str | Remote, refs: Iterable[str] = ()) -> TransferReport:
+        """Upload snapshots to ``s3://bucket/prefix``: all of them, or those named."""
+        return (Remote(remote) if isinstance(remote, str) else remote).push(self, refs)
+
+    def pull(self, remote: str | Remote, refs: Iterable[str] = ()) -> TransferReport:
+        """Download snapshots from ``s3://bucket/prefix``: all of them, or those named."""
+        return (Remote(remote) if isinstance(remote, str) else remote).pull(self, refs)
 
     @contextlib.contextmanager
     def _exclusive(self) -> Iterator[None]:
@@ -651,12 +662,6 @@ def file_signature(st: os.stat_result) -> str:
     On Windows the change time is the creation time, which does no harm here.
     """
     return f"{st.st_size}:{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}"
-
-
-def axis_hash(entries: list[Entry]) -> str:
-    """One hash for a whole axis: sorted (path, hash) pairs, so order on disk is irrelevant."""
-    lines = sorted(f"{e.path}\0{e.hash}\n" for e in entries)
-    return hashlib.sha256("".join(lines).encode()).hexdigest()
 
 
 def diff_environment(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:

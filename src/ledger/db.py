@@ -238,6 +238,27 @@ class LedgerDB:
                 (snap.id,),
             )
 
+    def insert_pulled(self, snap: Snapshot, entries: list[Entry]) -> None:
+        """Add a snapshot made elsewhere. HEAD keeps pointing at local work, if any."""
+        with self.writing():
+            head = self.head()
+            # A bare record may stand in for this snapshot, and others may name it as parent.
+            self.conn.execute("PRAGMA defer_foreign_keys = ON")
+            self.conn.execute("DELETE FROM deleted WHERE snapshot_id = ?", (snap.id,))
+            self.conn.execute("DELETE FROM snapshots WHERE id = ?", (snap.id,))
+            self.insert(snap, entries)
+            if snap.parent and not self.id_taken(snap.parent):
+                self.conn.execute(
+                    "INSERT INTO snapshots (id, created_at, tags, python_version, packages, os, "
+                    "cpu, hostname) VALUES (?, ?, '[]', '', '{}', '', '', '')",
+                    (snap.parent, snap.created_at),
+                )
+                self.conn.execute(
+                    "INSERT INTO deleted VALUES (?,?)", (snap.parent, snap.created_at)
+                )
+            if head:
+                self.conn.execute("UPDATE meta SET value = ? WHERE key = 'head'", (head,))
+
     # ----- verifications ---------------------------------------------------
 
     def add_verification(self, snapshot_id: str, at: str, verdict: str, report: dict) -> None:
@@ -277,7 +298,7 @@ class LedgerDB:
         return row is not None
 
     def put_recipe(self, file_hash: str, chunks: list[tuple[str, int]]) -> None:
-        with self.conn:
+        with self.writing():
             self.conn.executemany(
                 "INSERT OR IGNORE INTO chunks VALUES (?,?,?,?)",
                 [(file_hash, i, h, size) for i, (h, size) in enumerate(chunks)],

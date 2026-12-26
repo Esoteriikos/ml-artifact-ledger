@@ -47,3 +47,38 @@ jobs:
       - run: uv run pytest -m docker
         env:
           LEDGER_TEST_DOCKER: "1"
+
+  s3:
+    runs-on: ubuntu-latest
+    env:
+      LEDGER_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      AWS_ENDPOINT_URL_S3: http://127.0.0.1:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_DEFAULT_REGION: us-east-1
+      MINIO_COMMIT: 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked --group dev
+      # MinIO no longer publishes binaries or images, so its last release is built from
+      # source, pinned to the commit of RELEASE.2025-10-15T17-29-55Z.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - id: minio
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin/minio
+          key: minio-${{ env.MINIO_COMMIT }}
+      - if: steps.minio.outputs.cache-hit != 'true'
+        run: go install "github.com/minio/minio@$MINIO_COMMIT"
+      - name: Start MinIO
+        run: |
+          mkdir -p "$RUNNER_TEMP/minio"
+          nohup ~/go/bin/minio server "$RUNNER_TEMP/minio" --address 127.0.0.1:9000 > minio.log 2>&1 &
+          curl -sf --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:9000/minio/health/ready
+      - run: uv run pytest -m s3 -s
