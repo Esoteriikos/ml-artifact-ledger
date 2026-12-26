@@ -1,13 +1,13 @@
 """A snapshot never records bytes under the wrong hash, and a checkout never writes them."""
 
+import os
 import random
 from pathlib import Path
 
 import pytest
 
-import ledger.api as api
 from ledger.api import Ledger, LedgerError
-from ledger.store import ContentMismatch, ObjectStore, hash_file
+from ledger.store import ContentMismatch, ObjectStore, Stored
 
 SMALL = 10_000
 LARGE = 9 * 1024 * 1024  # above the chunking threshold
@@ -24,19 +24,64 @@ def test_file_changed_during_snapshot_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int
 ) -> None:
     path = _file(tmp_path, size)
+    os.utime(path, (1_000_000_000, 1_000_000_000))
     led = Ledger.init(tmp_path)
+    put_bytes = led.store.put_bytes
 
-    def hash_then_modify(target: Path) -> str:
-        digest = hash_file(target)
-        with open(target, "r+b") as fh:
+    def put_then_modify(data: bytes) -> Stored:
+        stored = put_bytes(data)
+        with open(path, "r+b") as fh:
             fh.write(b"changed")
-        return digest
+        return stored
 
-    monkeypatch.setattr(api, "hash_file", hash_then_modify)
+    monkeypatch.setattr(led.store, "put_bytes", put_then_modify)
     with pytest.raises(LedgerError, match="changed while"):
         led.snapshot(data=path)
     assert led.log() == []
-    assert led.db.chunk_count() == 0
+
+
+def _reads(led: Ledger, monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    seen: list[Path] = []
+    ingest = led._ingest
+    monkeypatch.setattr(led, "_ingest", lambda p, n: seen.append(p) or ingest(p, n))
+    return seen
+
+
+def test_unchanged_file_is_not_read_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _file(tmp_path, SMALL)
+    os.utime(path, (1_000_000_000, 1_000_000_000))
+    led = Ledger.init(tmp_path)
+    first = led.snapshot(data=path)
+    reads = _reads(led, monkeypatch)
+    second = led.snapshot(data=path)
+    assert reads == []
+    assert led.get(first).axes["data"].hash == led.get(second).axes["data"].hash
+    led.snapshot(data=path, rehash=True)
+    assert reads == [path]
+
+
+def test_freshly_written_file_is_read_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same size, same timestamp, new content: the case a timestamp check alone misses."""
+    path = _file(tmp_path, SMALL)
+    led = Ledger.init(tmp_path)
+    first = led.snapshot(data=path)
+    st = path.stat()
+    path.write_bytes(b"x" * SMALL)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    second = led.snapshot(data=path)
+    assert led.get(first).axes["data"].hash != led.get(second).axes["data"].hash
+
+
+def test_unchanged_file_is_read_if_its_object_is_gone(tmp_path: Path) -> None:
+    path = _file(tmp_path, SMALL)
+    os.utime(path, (1_000_000_000, 1_000_000_000))
+    led = Ledger.init(tmp_path)
+    digest = led.entries(led.snapshot(data=path))[0].hash
+    led.store.path_for(digest).unlink()
+    led.snapshot(data=path)
+    assert led.store.verify(digest)
 
 
 def test_put_file_detects_change_between_hash_and_copy(

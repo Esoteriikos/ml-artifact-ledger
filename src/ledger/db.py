@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS chunks (
     PRIMARY KEY (file_hash, idx)
 );
 CREATE INDEX IF NOT EXISTS chunks_chunk ON chunks(chunk_hash);
+CREATE TABLE IF NOT EXISTS seen_files (
+    path      TEXT PRIMARY KEY,
+    signature TEXT NOT NULL,
+    hash      TEXT NOT NULL
+);
 """
 
 
@@ -73,7 +78,7 @@ class UnknownId(LookupError):
 class LedgerDB:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
-        self.conn = sqlite3.connect(self.path)
+        self.conn = sqlite3.connect(self.path, timeout=60)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
@@ -141,6 +146,19 @@ class LedgerDB:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (snap.id,),
             )
+
+    # ----- unchanged files -------------------------------------------------
+
+    def seen_hash(self, path: str, signature: str) -> str | None:
+        """Hash of ``path`` when last recorded, if its size and times are still the same."""
+        row = self.conn.execute(
+            "SELECT hash FROM seen_files WHERE path = ? AND signature = ?", (path, signature)
+        ).fetchone()
+        return row["hash"] if row else None
+
+    def remember_files(self, seen: list[tuple[str, str, str]]) -> None:
+        with self.conn:
+            self.conn.executemany("INSERT OR REPLACE INTO seen_files VALUES (?,?,?)", seen)
 
     # ----- chunk recipes ---------------------------------------------------
 
