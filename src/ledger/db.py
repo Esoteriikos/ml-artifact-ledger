@@ -72,6 +72,10 @@ CREATE TABLE IF NOT EXISTS verifications (
     report      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS verifications_snapshot ON verifications(snapshot_id);
+CREATE TABLE IF NOT EXISTS deleted (
+    snapshot_id TEXT PRIMARY KEY REFERENCES snapshots(id),
+    at          TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS seen_files (
     path      TEXT PRIMARY KEY,
     signature TEXT NOT NULL,
@@ -269,6 +273,11 @@ class LedgerDB:
 
     # ----- read ------------------------------------------------------------
 
+    def id_taken(self, snapshot_id: str) -> bool:
+        """Whether a snapshot has this id, deleted ones included."""
+        row = self.conn.execute("SELECT 1 FROM snapshots WHERE id = ?", (snapshot_id,)).fetchone()
+        return row is not None
+
     def resolve(self, ref: str) -> str:
         """Turn HEAD, a tag, a full id or a unique start of one into a full id."""
         if ref.upper() == "HEAD":
@@ -280,14 +289,17 @@ class LedgerDB:
         # of an id, and picking a random snapshot for it would be silent and wrong.
         tagged = self.conn.execute(
             "SELECT snapshots.id FROM snapshots, json_each(snapshots.tags) "
-            "WHERE json_each.value = ? ORDER BY created_at DESC, snapshots.rowid DESC LIMIT 1",
+            "WHERE json_each.value = ? AND snapshots.id NOT IN (SELECT snapshot_id FROM deleted) "
+            "ORDER BY created_at DESC, snapshots.rowid DESC LIMIT 1",
             (ref,),
         ).fetchone()
         if tagged:
             return tagged["id"]
         if len(ref) >= MIN_PREFIX and set(ref) <= set("0123456789abcdef"):
             rows = self.conn.execute(
-                "SELECT id FROM snapshots WHERE id LIKE ? LIMIT 2", (ref + "%",)
+                "SELECT id FROM snapshots WHERE id LIKE ? "
+                "AND id NOT IN (SELECT snapshot_id FROM deleted) LIMIT 2",
+                (ref + "%",),
             ).fetchall()
             if len(rows) == 1:
                 return rows[0]["id"]
@@ -312,13 +324,18 @@ class LedgerDB:
         return [Entry(**dict(r)) for r in self.conn.execute(sql, params)]
 
     def list(self, limit: int | None = None) -> list[Snapshot]:
-        sql = "SELECT * FROM snapshots ORDER BY created_at DESC, rowid DESC"
+        sql = (
+            "SELECT * FROM snapshots WHERE id NOT IN (SELECT snapshot_id FROM deleted) "
+            "ORDER BY created_at DESC, rowid DESC"
+        )
         if limit:
             sql += f" LIMIT {int(limit)}"
         return [self._snapshot_from_row(r) for r in self.conn.execute(sql)]
 
     def count(self) -> int:
-        return self.conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
+        return self.conn.execute(
+            "SELECT (SELECT COUNT(*) FROM snapshots) - (SELECT COUNT(*) FROM deleted)"
+        ).fetchone()[0]
 
     def snapshots_using(self, digest_prefix: str) -> list[tuple[str, str, str]]:
         """(snapshot_id, axis, path_or_root) for every use of a hash prefix.
@@ -346,9 +363,47 @@ class LedgerDB:
         ).fetchall()
         return [(r["snapshot_id"], r["created_at"], r["hash"], r["size"]) for r in rows]
 
-    def all_hashes(self) -> Iterator[str]:
-        for r in self.conn.execute("SELECT DISTINCT hash FROM entries"):
-            yield r["hash"]
+    # ----- deleting --------------------------------------------------------
+
+    def delete(self, snapshot_id: str, at: str) -> None:
+        """Forget a snapshot's contents.
+
+        Its bare record stays, unlisted, because the ids of later snapshots include it.
+        """
+        with self.writing():
+            for table in ("entries", "axes", "runs", "verifications"):
+                self.conn.execute(f"DELETE FROM {table} WHERE snapshot_id = ?", (snapshot_id,))
+            self.conn.execute("INSERT INTO deleted VALUES (?,?)", (snapshot_id, at))
+            if self.head() == snapshot_id:
+                newest = self.list(limit=1)
+                if newest:
+                    self.conn.execute(
+                        "UPDATE meta SET value = ? WHERE key = 'head'", (newest[0].id,)
+                    )
+                else:
+                    self.conn.execute("DELETE FROM meta WHERE key = 'head'")
+
+    def drop_unused_recipes(self, dry_run: bool = False) -> int:
+        """Delete the chunk lists of files no snapshot holds. Returns how many files."""
+        unused = "file_hash NOT IN (SELECT hash FROM entries)"
+        count = self.conn.execute(
+            f"SELECT COUNT(DISTINCT file_hash) FROM chunks WHERE {unused}"
+        ).fetchone()[0]
+        if not dry_run:
+            with self.writing():
+                self.conn.execute(f"DELETE FROM chunks WHERE {unused}")
+                self.conn.execute(
+                    "DELETE FROM seen_files WHERE hash NOT IN (SELECT hash FROM entries)"
+                )
+        return count
+
+    def live_objects(self) -> set[str]:
+        """Names of every object some snapshot needs, as a whole file or as a chunk."""
+        rows = self.conn.execute(
+            "SELECT hash FROM entries UNION SELECT chunk_hash FROM chunks "
+            "WHERE file_hash IN (SELECT hash FROM entries)"
+        )
+        return {r["hash"] for r in rows}
 
     # ----- helpers ---------------------------------------------------------
 

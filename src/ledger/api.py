@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import json
 import os
 import subprocess
 import sys
@@ -17,9 +16,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ledger import chunking, configdiff, drift, environment, schema, verify
+from ledger import chunking, configdiff, drift, environment, maintenance, schema, verify
 from ledger.db import LedgerDB
 from ledger.drift import DriftReport
+from ledger.locks import Busy, LedgerLock
+from ledger.maintenance import CheckReport, GCReport
 from ledger.models import AXES, AxisRecord, Entry, Environment, Run, Snapshot
 from ledger.schema import ConfigSchema
 from ledger.store import ObjectStore, Stored, hash_file
@@ -30,6 +31,9 @@ READ_AHEAD = 8
 WORKERS = min(8, os.cpu_count() or 1)
 SETTLED_NS = 2_000_000_000  # coarsest common file timestamp (FAT) is 2 seconds
 _SKIP_DIRS = {".ledger", ".git", "__pycache__"}
+# A file being restored has this ending until it is complete. An interrupted checkout can
+# leave one behind; it is never recorded, and the next checkout replaces it.
+PARTIAL = ".ledger-tmp"
 _SKIP_CODE_DIRS = {".venv", "venv", "node_modules", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
 # Settings that change numeric results. Recorded with every run when they are set.
 RUN_ENV = (
@@ -88,6 +92,7 @@ class Ledger:
             )
         self.store = ObjectStore(self.dir / "objects")
         self.db = LedgerDB(self.dir / "ledger.db")
+        self.lock = LedgerLock(self.dir / "lock.db")
 
     # ----- construction ----------------------------------------------------
 
@@ -135,8 +140,9 @@ class Ledger:
             raise LedgerError(
                 "nothing to snapshot: pass at least one of data=, model=, config=, code="
             )
-        axes, entries = self._record_axes(given, given, rehash)
-        return self._save(axes, entries, tags, message, environment.capture(self.root))
+        with self.lock.shared():
+            axes, entries = self._record_axes(given, given, rehash)
+            return self._save(axes, entries, tags, message, environment.capture(self.root))
 
     def run(
         self,
@@ -164,6 +170,20 @@ class Ledger:
             command[0] = "python"
         given = {"data": data, "config": config, "code": code}
         inputs = {k: v for k, v in given.items() if v is not None}
+        # Held for the whole run: until the snapshot is saved, nothing refers to its inputs.
+        with self.lock.shared():
+            return self._run(command, model, given, inputs, tags, message, env)
+
+    def _run(
+        self,
+        command: list[str],
+        model: Path | str,
+        given: dict[str, Path | str | None],
+        inputs: dict[str, Path | str],
+        tags: Iterable[str] | None,
+        message: str | None,
+        env: Iterable[str],
+    ) -> str:
         state = environment.capture(self.root)
         axes, entries = self._record_axes(inputs, given | {"model": model})
 
@@ -228,27 +248,21 @@ class Ledger:
         env: Environment,
         run: Run | None = None,
     ) -> str:
-        created_at = datetime.now(UTC).isoformat(timespec="seconds")
         tag_list = sorted(set(tags or []))
+        self.store.sync()
         with self.db.writing():  # the parent must still be the newest when we insert
             parent = self.db.head()
-            manifest = {
-                "created_at": created_at,
-                "parent": parent,
-                "message": message,
-                "tags": tag_list,
-                "axes": {k: v.hash for k, v in axes.items()},
-                "environment": env.to_dict(),
-            }
-            if run:
-                manifest["run"] = run.to_dict()
-            snap_id = hashlib.sha256(
-                json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
-            self.db.insert(
-                Snapshot(snap_id, created_at, parent, message, tag_list, env, axes, run), entries
-            )
-        return snap_id
+            while True:
+                created_at = datetime.now(UTC).isoformat(timespec="microseconds")
+                snap = Snapshot("", created_at, parent, message, tag_list, env, axes, run)
+                snap.id = maintenance.manifest_id(snap.to_dict())
+                # Recording the same files again right after deleting them would give the
+                # same id if the clock had not moved.
+                if not self.db.id_taken(snap.id):
+                    break
+                time.sleep(0.001)
+            self.db.insert(snap, entries)
+        return snap.id
 
     def _collect(self, axis: str, path: Path) -> tuple[str, str, list[Path]]:
         abs_path = (self.root / path).resolve() if not path.is_absolute() else path.resolve()
@@ -267,7 +281,9 @@ class Ledger:
         for dirpath, dirnames, filenames in os.walk(abs_path):
             skip = _SKIP_DIRS | _SKIP_CODE_DIRS if axis == "code" else _SKIP_DIRS
             dirnames[:] = sorted(d for d in dirnames if d not in skip)
-            files.extend(Path(dirpath) / name for name in sorted(filenames))
+            files.extend(
+                Path(dirpath) / name for name in sorted(filenames) if not name.endswith(PARTIAL)
+            )
         return rel_root, "dir", files
 
     def verify(self, ref: str, **options: Any) -> VerifyReport:
@@ -275,7 +291,37 @@ class Ledger:
 
         See :func:`ledger.verify.verify` for the options.
         """
-        return verify.verify(self, ref, **options)
+        with self.lock.shared():
+            return verify.verify(self, ref, **options)
+
+    # ----- deleting --------------------------------------------------------
+
+    def delete(self, ref: str) -> str:
+        """Delete a snapshot. Its files stay in the store until :meth:`gc`."""
+        with self._exclusive():
+            snap_id = self.db.resolve(ref)
+            self.db.delete(snap_id, datetime.now(UTC).isoformat(timespec="seconds"))
+        return snap_id
+
+    def gc(self, dry_run: bool = False) -> GCReport:
+        """Remove every stored object that no snapshot needs."""
+        with self._exclusive():
+            return maintenance.collect_garbage(self, dry_run)
+
+    def check(self) -> CheckReport:
+        """Re-read everything the ledger refers to and report what is missing or damaged."""
+        with self.lock.shared():
+            return maintenance.check(self)
+
+    @contextlib.contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        try:
+            with self.lock.exclusive():
+                yield
+        except Busy as exc:
+            raise LedgerError(
+                f"{exc}. A snapshot, run or checkout is in progress; try again when it is done"
+            ) from None
 
     # ----- object storage --------------------------------------------------
 
@@ -363,7 +409,7 @@ class Ledger:
     def _restore_file(self, digest: str, target: Path) -> None:
         """Write a stored file to ``target``, replacing it only once the hash checks out."""
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".ledger-tmp")
+        tmp = target.with_name(target.name + PARTIAL)
         hasher = hashlib.sha256()
         try:
             with open(tmp, "wb") as out:
@@ -541,6 +587,12 @@ class Ledger:
         are never overwritten unless ``force`` is set. Files on disk that the
         snapshot does not contain are left alone and listed in ``extra``.
         """
+        with self.lock.shared():
+            return self._checkout(ref, into, axes, force)
+
+    def _checkout(
+        self, ref: str, into: Path | str | None, axes: Iterable[str] | None, force: bool
+    ) -> CheckoutReport:
         snap = self.db.get(ref)
         dest = Path(into).resolve() if into else self.root
         wanted = set(axes) if axes else set(AXES)
@@ -581,6 +633,8 @@ class Ledger:
             for dirpath, dirnames, filenames in os.walk(root_dir):
                 dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
                 for name in filenames:
+                    if name.endswith(PARTIAL):
+                        continue
                     rel = (Path(dirpath) / name).relative_to(dest).as_posix()
                     if rel not in snapshot_paths:
                         report.extra.append(rel)
