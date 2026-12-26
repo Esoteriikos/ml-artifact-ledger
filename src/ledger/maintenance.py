@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ledger.models import Entry
 from ledger.store import TMP_PREFIX
 
 if TYPE_CHECKING:
@@ -135,3 +136,9 @@ def manifest_id(record: dict[str, Any]) -> str:
         manifest["run"] = record["run"]
     encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def axis_hash(entries: list[Entry]) -> str:
+    """One hash for a whole axis: sorted (path, hash) pairs, so order on disk is irrelevant."""
+    lines = sorted(f"{e.path}\0{e.hash}\n" for e in entries)
+    return hashlib.sha256("".join(lines).encode()).hexdigest()

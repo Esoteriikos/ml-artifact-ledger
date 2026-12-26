@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shlex
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ from ledger.api import Ledger, LedgerError
 from ledger.configdiff import ConfigParseError, load_config
 from ledger.drift import DriftError
 from ledger.models import AXES, Snapshot
+from ledger.remote import Remote, RemoteError
 from ledger.schema import check as check_config
 from ledger.verify import VerifyError
 
@@ -338,6 +341,77 @@ def check(root: str | None) -> None:
         + ("all sound" if report.ok else f"{len(report.problems)} problem(s)")
     )
     sys.exit(0 if report.ok else 1)
+
+
+@contextlib.contextmanager
+def _remote_errors() -> Iterator[None]:
+    try:
+        yield
+    except (RemoteError, LedgerError, LookupError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@main.command()
+@click.argument("remote")
+@click.argument("refs", nargs=-1)
+@click.pass_obj
+def push(root: str | None, remote: str, refs: tuple[str, ...]) -> None:
+    """Upload snapshots to REMOTE (s3://bucket/prefix). All of them unless REFS are given."""
+    with _remote_errors():
+        r = _open(root).push(remote, refs)
+    click.echo(
+        f"pushed {len(r.snapshots)} snapshot(s), {r.objects} new object(s), "
+        f"{_human_size(r.bytes)}; {r.already_there} already there"
+    )
+
+
+@main.command()
+@click.argument("remote")
+@click.argument("refs", nargs=-1)
+@click.pass_obj
+def pull(root: str | None, remote: str, refs: tuple[str, ...]) -> None:
+    """Download snapshots from REMOTE (s3://bucket/prefix). All of them unless REFS are given."""
+    with _remote_errors():
+        r = _open(root).pull(remote, refs)
+    click.echo(
+        f"pulled {len(r.snapshots)} snapshot(s), {r.objects} new object(s), "
+        f"{_human_size(r.bytes)}; {r.already_there} already here"
+    )
+
+
+@main.group()
+def remote() -> None:
+    """List, delete and collect snapshots in an S3 bucket."""
+
+
+@remote.command("log")
+@click.argument("address")
+def remote_log(address: str) -> None:
+    """List the snapshots at ADDRESS."""
+    with _remote_errors():
+        for m in Remote(address).manifests():
+            _print_log_line(m.snapshot)
+
+
+@remote.command("delete")
+@click.argument("address")
+@click.argument("refs", nargs=-1, required=True)
+def remote_delete(address: str, refs: tuple[str, ...]) -> None:
+    """Delete snapshots at ADDRESS. Their files stay until `ledger remote gc`."""
+    with _remote_errors():
+        for ref in refs:
+            click.echo(f"deleted {Remote(address).delete(ref)[:12]}")
+
+
+@remote.command("gc")
+@click.argument("address")
+@click.option("--dry-run", is_flag=True, help="Only say what would be removed.")
+def remote_gc(address: str, dry_run: bool) -> None:
+    """Remove files at ADDRESS that no snapshot there needs."""
+    with _remote_errors():
+        r = Remote(address).gc(dry_run)
+    verb = "would remove" if dry_run else "removed"
+    click.echo(f"{verb} {r.objects} object(s), {_human_size(r.bytes)}; kept {r.kept}")
 
 
 def _print_recorded(snap: Snapshot) -> None:
