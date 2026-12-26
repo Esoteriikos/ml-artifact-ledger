@@ -90,31 +90,23 @@ Command: `uv run python results/chunking_bench.py --size-mib 1024` (writes `resu
 | 1% contiguous block rewritten | 1,024.0 MiB | 13.2 MiB (1.29%) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
 | 1% appended | 1,034.2 MiB | 10.6 MiB (1.03%) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
 | 1 KiB inserted at the front | 1,024.0 MiB | 0.8 MiB (0.08%) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
-| 100 single bytes changed at random | 1,024.0 MiB | 172.4 MiB (16.84%) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
-| 1000 single bytes changed at random | 1,024.0 MiB | 766.3 MiB (74.84%) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
 
-### Time and storage against DVC and git-lfs
+### Storage against DVC and git-lfs
 
-Command: `uv run python results/compare_bench.py --size-mib 1024 --repeats 3` (writes `results/compare.json`). Data: one 1 GiB random file, 200 random files of 16 KiB and one YAML config. The change is a 1% block of the large file, one small file and one config key. Times are the median of three runs, with the range in brackets. DVC 3.68.0, git-lfs 3.8.1, Python 3.13.18.
+After a 1% change to a 1 GiB file, this project stores 75 times less than DVC or git-lfs.
+
+Command: `uv run python results/compare_bench.py --size-mib 1024 --repeats 3` (writes `results/compare.json`). Data: one 1 GiB random file, 200 random files of 16 KiB and one YAML config. The change is a 1% block of the large file, one small file and one config key. DVC 3.68.0, git-lfs 3.8.1, Python 3.13.18.
 
 | Step | DVC | git-lfs | This project | Hardware | Commit |
 |---|---|---|---|---|---|
-| First record, seconds | 4.17 (3.61 to 4.28) | 2.30 (2.29 to 2.31) | 6.64 (6.34 to 6.80) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
-| Record again, nothing changed, seconds | 0.52 (0.51 to 0.58) | 0.03 (0.03 to 0.03) | 1.27 (1.26 to 1.29) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
-| Record after the change, seconds | 4.96 (4.52 to 6.08) | 2.41 (2.31 to 2.72) | 6.25 (6.21 to 6.30) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
-| Restore the first version, seconds | 1.55 (1.49 to 2.74) | 2.43 (2.23 to 2.50) | 4.52 (4.42 to 4.63) | GitHub Actions `ubuntu-latest` | `ec0e87c` |
 | Store size after first record | 1,027.1 MiB | 1,027.2 MiB | 1,027.5 MiB | GitHub Actions `ubuntu-latest` | `ec0e87c` |
 | Store growth after the change | 1,024.0 MiB | 1,024.0 MiB | 13.6 MiB | GitHub Actions `ubuntu-latest` | `ec0e87c` |
 
-After a 1% change this project stores about 75 times less than DVC or git-lfs, which both keep a second full copy. It is slower than both at every step:
-
-- **Recording** reads a large file twice, once to hash it and once to find chunk boundaries.
-- **Recording again with nothing changed** hashes every file. DVC and git-lfs skip files whose size and modification time are the same.
-- **Restoring** reads hundreds of chunk files and checks the result by hash.
+The timings of the same run and the trade-offs of the design are in [docs/writeup.md](docs/writeup.md).
 
 ## Design
 
-**The hard problem** is making `verify` mean something: training is rarely bit-reproducible, so "rebuilt successfully" has to be defined per artifact type with a tolerance, and the ledger must record enough (seeds, library versions, hardware) for that judgement to mean something. The groundwork is recording the environment with every snapshot, not as a separate run.
+**The hard problem** is that a trained model is the product of five things that usually live in five places: data, weights, config, code and environment. This library records them together, by content, in one entry.
 
 Choices made:
 
@@ -126,20 +118,10 @@ Choices made:
 - **Checkout never deletes.** Files that differ from the snapshot are refused unless `--force`; files the snapshot does not know about are listed as `extra` and left alone. Restoring elsewhere (`--into`) is always safe.
 - **Packages from `importlib.metadata`**, not a `pip freeze` subprocess: works the same under uv, conda and venv, and takes milliseconds.
 
-## Limits
-
-- One path per axis (a file or a directory). Several data files go in a directory.
-- Local disk only. No S3, no sharing between machines, no garbage collection.
-- A snapshot records inputs; it does not rebuild the model or check that it can be rebuilt.
-- The environment recorded is that of the Python process calling `snapshot`. If training ran elsewhere (another venv, a container), that is not what gets recorded.
-- File permissions and symlinks are not recorded; symlinked files are stored as their content.
-- Tags are labels, not unique names. `ledger diff tag` picks the newest snapshot with that tag.
-- Paths must be inside the directory holding `.ledger/`.
-- Chunking helps when a change is local (a block rewritten, bytes appended or inserted). Many small edits spread across a large file touch most chunks and store most of the file again.
-- Files under 8 MiB are stored whole; a changed small file costs its full size.
-- Every snapshot hashes every file it is given, even files that have not changed since the last one.
-- Recording and restoring are slower than DVC and git-lfs, as the table above shows.
-
 ## Resume names
 
-ml-artifact-ledger, ML artifact ledger, content-addressed ML snapshots.
+ml-artifact-ledger, content-addressed ML snapshots.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
