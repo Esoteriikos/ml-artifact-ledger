@@ -26,6 +26,11 @@ def _open(root: str | None) -> Ledger:
         raise click.ClickException(str(exc)) from None
 
 
+def _when(timestamp: str) -> str:
+    """A stored UTC timestamp to the second."""
+    return timestamp[:19] + "Z"
+
+
 def _human_size(n: int) -> str:
     size = float(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -292,6 +297,49 @@ def drift(
     sys.exit(0 if report.in_sync else 1)
 
 
+@main.command()
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def delete(root: str | None, refs: tuple[str, ...]) -> None:
+    """Delete snapshots. Their files stay stored until `ledger gc`."""
+    led = _open(root)
+    for ref in refs:
+        try:
+            click.echo(f"deleted {led.delete(ref)[:12]}")
+        except (LedgerError, LookupError) as exc:
+            raise click.ClickException(str(exc)) from None
+
+
+@main.command()
+@click.option("--dry-run", is_flag=True, help="Only say what would be removed.")
+@click.pass_obj
+def gc(root: str | None, dry_run: bool) -> None:
+    """Remove stored files that no snapshot needs."""
+    led = _open(root)
+    try:
+        r = led.gc(dry_run)
+    except LedgerError as exc:
+        raise click.ClickException(str(exc)) from None
+    verb = "would remove" if dry_run else "removed"
+    click.echo(f"{verb} {r.objects} object(s), {_human_size(r.bytes)}; kept {r.kept}")
+    if r.leftovers:
+        click.echo(f"{verb} {r.leftovers} leftover(s) of interrupted commands")
+
+
+@main.command()
+@click.pass_obj
+def check(root: str | None) -> None:
+    """Re-read everything the snapshots refer to. Exits 1 if anything is missing or damaged."""
+    report = _open(root).check()
+    for problem in report.problems:
+        click.echo(problem)
+    click.echo(
+        f"{report.snapshots} snapshot(s), {report.files} file(s), {report.objects} object(s): "
+        + ("all sound" if report.ok else f"{len(report.problems)} problem(s)")
+    )
+    sys.exit(0 if report.ok else 1)
+
+
 def _print_recorded(snap: Snapshot) -> None:
     click.echo(f"snapshot {snap.short_id}")
     for axis in AXES:
@@ -333,7 +381,7 @@ def _print_log_line(s: Snapshot) -> None:
     axes = " ".join(f"{a}={s.axes[a].hash[:8]}" for a in AXES if a in s.axes)
     tags = f"  [{', '.join(s.tags)}]" if s.tags else ""
     commit = (s.environment.git_commit or "-")[:8]
-    click.echo(f"{s.short_id}  {s.created_at}  git={commit}  {axes}{tags}")
+    click.echo(f"{s.short_id}  {_when(s.created_at)}  git={commit}  {axes}{tags}")
     if s.message:
         click.echo(f"    {s.message}")
 
@@ -356,7 +404,7 @@ def show(root: str | None, ref: str, as_json: bool) -> None:
         click.echo(json.dumps(d, indent=2))
         return
     click.echo(f"snapshot {snap.id}")
-    click.echo(f"created  {snap.created_at}")
+    click.echo(f"created  {_when(snap.created_at)}")
     click.echo(f"parent   {snap.parent or '-'}")
     if snap.tags:
         click.echo(f"tags     {', '.join(snap.tags)}")
@@ -525,7 +573,7 @@ def history(root: str | None, path: str) -> None:
     prev = None
     for sid, created, digest, size in rows:
         mark = " " if prev is None or prev == digest else "*"
-        click.echo(f"{sid[:12]}  {created}  {digest[:12]}  {_human_size(size):>9} {mark}")
+        click.echo(f"{sid[:12]}  {_when(created)}  {digest[:12]}  {_human_size(size):>9} {mark}")
         prev = digest
     click.echo("* = differs from the newer snapshot above it")
 

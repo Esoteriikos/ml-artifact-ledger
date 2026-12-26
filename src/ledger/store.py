@@ -23,6 +23,7 @@ from typing import BinaryIO
 
 ALGORITHM = "sha256"
 _BUF = 1 << 20
+TMP_PREFIX = ".tmp-"
 
 
 def hash_bytes(data: bytes) -> str:
@@ -51,6 +52,7 @@ class ObjectStore:
     def __init__(self, root: Path | str) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        self._touched: set[Path] = set()
 
     # ----- paths -----------------------------------------------------------
 
@@ -95,10 +97,13 @@ class ObjectStore:
     def _write_atomic(self, digest: str, writer) -> None:
         target = self.path_for(digest)
         target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
+        self._touched.add(target.parent)
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=TMP_PREFIX)
         try:
             with os.fdopen(fd, "wb") as out:
                 writer(out)
+                out.flush()
+                os.fsync(out.fileno())  # or a power cut could leave the name without the bytes
             os.replace(tmp, target)
         except BaseException as exc:
             with contextlib.suppress(OSError):
@@ -108,6 +113,18 @@ class ObjectStore:
             if isinstance(exc, PermissionError) and target.is_file():
                 return
             raise
+
+    def sync(self) -> None:
+        """Make the names of new objects durable. Call before recording a use of them."""
+        touched, self._touched = self._touched, set()
+        if os.name == "nt":  # NTFS journals names; folders cannot be opened there
+            return
+        for folder in (*touched, self.root):
+            fd = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     # ----- read ------------------------------------------------------------
 
@@ -138,7 +155,7 @@ class ObjectStore:
     def iter_digests(self) -> Iterator[str]:
         for prefix in sorted(p for p in self.root.iterdir() if p.is_dir()):
             for obj in sorted(prefix.iterdir()):
-                if obj.is_file() and not obj.name.startswith(".tmp-"):
+                if obj.is_file() and not obj.name.startswith(TMP_PREFIX):
                     yield prefix.name + obj.name
 
     def stats(self) -> dict[str, int]:
