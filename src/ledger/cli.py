@@ -288,6 +288,24 @@ def uses(root: str | None, hash_prefix: str) -> None:
 
 
 @main.command()
+@click.argument("path")
+@click.pass_obj
+def history(root: str | None, path: str) -> None:
+    """List every snapshot that recorded PATH, with the hash it had each time."""
+    led = _open(root)
+    rows = led.history(path)
+    if not rows:
+        click.echo(f"no snapshot recorded {path}")
+        sys.exit(1)
+    prev = None
+    for sid, created, digest, size in rows:
+        mark = " " if prev is None or prev == digest else "*"
+        click.echo(f"{sid[:12]}  {created}  {digest[:12]}  {_human_size(size):>9} {mark}")
+        prev = digest
+    click.echo("* = differs from the newer snapshot above it")
+
+
+@main.command()
 @click.pass_obj
 def status(root: str | None) -> None:
     """Show where the ledger is and how much it stores."""

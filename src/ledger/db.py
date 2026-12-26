@@ -233,6 +233,16 @@ class LedgerDB:
         ).fetchall()
         return [(r["snapshot_id"], r["axis"], r["path"]) for r in rows]
 
+    def history(self, path: str) -> list[tuple[str, str, str, int]]:
+        """(snapshot_id, created_at, hash, size) per snapshot holding ``path``, newest first."""
+        rows = self.conn.execute(
+            """SELECT e.snapshot_id, s.created_at, e.hash, e.size
+               FROM entries e JOIN snapshots s ON s.id = e.snapshot_id
+               WHERE e.path = ? ORDER BY s.created_at DESC, s.rowid DESC""",
+            (path,),
+        ).fetchall()
+        return [(r["snapshot_id"], r["created_at"], r["hash"], r["size"]) for r in rows]
+
     def all_hashes(self) -> Iterator[str]:
         for r in self.conn.execute("SELECT DISTINCT hash FROM entries"):
             yield r["hash"]

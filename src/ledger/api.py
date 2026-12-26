@@ -242,8 +242,25 @@ class Ledger:
         return self.db.entries(self.db.resolve(ref), axis)
 
     def lineage(self, hash_prefix: str) -> list[tuple[str, str, str]]:
-        """Snapshots whose data, model or config used a content hash."""
+        """Snapshots whose data, model or config used a content hash.
+
+        The prefix may name a single file's hash or a whole axis hash (the
+        value shown by ``ledger log``), so both "which runs used this exact
+        dataset directory" and "which runs used this one config file" work.
+        """
         return self.db.snapshots_using(hash_prefix)
+
+    def history(self, path: Path | str) -> list[tuple[str, str, str, int]]:
+        """Every version of one file: (snapshot id, created_at, hash, size), newest first."""
+        rel = self._relative(Path(path))
+        return self.db.history(rel)
+
+    def _relative(self, path: Path) -> str:
+        abs_path = (self.root / path) if not path.is_absolute() else path
+        try:
+            return abs_path.resolve().relative_to(self.root).as_posix()
+        except ValueError:
+            return path.as_posix()
 
     # ----- diff ------------------------------------------------------------
 
@@ -443,3 +460,11 @@ def checkout(
 
 def log(limit: int | None = None, root: Path | str | None = None) -> list[Snapshot]:
     return Ledger.find(root).log(limit)
+
+
+def uses(hash_prefix: str, root: Path | str | None = None) -> list[tuple[str, str, str]]:
+    return Ledger.find(root).lineage(hash_prefix)
+
+
+def history(path: Path | str, root: Path | str | None = None) -> list[tuple[str, str, str, int]]:
+    return Ledger.find(root).history(path)
