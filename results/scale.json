@@ -1,0 +1,25 @@
+{
+ "command": "python results/scale_bench.py --files 5000 --snapshots 200",
+ "machine": {
+  "os": "Linux-7.0.0-1021-aws-x86_64-with-glibc2.43",
+  "cpus": 4,
+  "note": "GitHub Actions ubuntu-latest runner"
+ },
+ "files": 5000,
+ "snapshots": 200,
+ "changed_each_time": 5,
+ "ms": {
+  "first snapshot": 1466.2,
+  "snapshots 2 to 11, median": 195.0,
+  "last 10 snapshots, median": 275.5,
+  "log": 2.6,
+  "diff": 20.0,
+  "uses": 105.4,
+  "history of one file": 61.8,
+  "schema": 26.3,
+  "gc, nothing to remove": 175.7,
+  "check": 2115.3
+ },
+ "database_mib": 353.0,
+ "objects_mib": 23.4
+}
