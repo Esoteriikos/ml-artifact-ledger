@@ -618,6 +618,17 @@ class Ledger:
 
     # ----- checkout --------------------------------------------------------
 
+    def _is_on_disk(self, entry: Entry, path: Path) -> bool:
+        """Whether a file has the recorded content, read only if the ledger cannot tell."""
+        st = path.stat()
+        if st.st_size != entry.size:
+            return False
+        known = None
+        if path.is_relative_to(self.root):
+            rel = path.relative_to(self.root).as_posix()
+            known = self.db.seen_hash(rel, file_signature(st))
+        return (known or hash_file(path)) == entry.hash
+
     def checkout(
         self,
         ref: str,
@@ -651,7 +662,7 @@ class Ledger:
         for e in entries:
             target = dest / e.path
             if target.is_file():
-                same = target.stat().st_size == e.size and hash_file(target) == e.hash
+                same = self._is_on_disk(e, target)
                 if not same and not force:
                     conflicts.append(e.path)
                 plan.append((e, target, same))

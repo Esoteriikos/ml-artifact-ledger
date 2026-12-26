@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from ledger.api import Ledger, LedgerError
+from ledger.api import CheckoutConflict, Ledger, LedgerError
 from ledger.store import ContentMismatch, ObjectStore, Stored
 
 SMALL = 10_000
@@ -110,3 +110,21 @@ def test_corrupt_object_never_replaces_a_file(tmp_path: Path, size: int) -> None
         led.checkout(sid, force=True)
     assert path.read_bytes() == b"work in progress"
     assert list(tmp_path.glob("*.ledger-tmp")) == []
+
+
+def test_checkout_does_not_read_files_it_knows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "f.bin"
+    path.write_bytes(b"one")
+    os.utime(path, (1_600_000_000, 1_600_000_000))
+    led = Ledger.init(tmp_path)
+    led.snapshot(data="f.bin", tags=["v1"])
+    with monkeypatch.context() as patch:
+        patch.setattr("ledger.api.hash_file", lambda p: pytest.fail("read again"))
+        assert led.checkout("v1").unchanged == ["f.bin"]
+    path.write_bytes(b"two")  # same size, so only its timestamp gives it away
+    with pytest.raises(CheckoutConflict):
+        led.checkout("v1")
+    assert led.checkout("v1", force=True).restored == ["f.bin"]
+    assert path.read_bytes() == b"one"
