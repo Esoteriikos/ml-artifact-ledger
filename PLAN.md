@@ -25,3 +25,10 @@ From the roadmap in `Github_Updates/github-roadmap.md`. Standards in `Github_Upd
 - **Design rules for "easy to use":** zero configuration to start (`pip install`, one call); never requires a server; never changes the user's files; every command works offline; errors say what to do next.
 - **Needs:** no GPU. Builds on your `schema-compiler` ideas (schema-aware config handling) without reusing the repo.
 - **Risk:** crowded space. The library must win on the three things above (one ledger, semantic diff, verify), or it becomes another DVC. Decide at level 2 whether to continue.
+
+## Decisions
+
+- **2026-12-25, config diff moved from level 2 to level 1.** The structural YAML/JSON/TOML diff is small (one module, no dependencies beyond PyYAML) and the quickstart is not convincing without it: file-level "config changed" is what DVC already gives. Level 2 keeps the harder config pieces (renamed key vs changed value, defaults filled in).
+- **2026-12-25, SHA-256 rather than BLAKE3 at level 1.** BLAKE3 needs a native wheel; SHA-256 is in the standard library and hashes at disk speed on this machine. Revisit when chunking makes hashing the bottleneck, and keep the algorithm name alongside hashes so a switch is possible.
+- **2026-12-25, one path per axis.** The schema keys axes by (snapshot, axis) with one root. Lists of paths were considered and dropped: a directory does the same job and keeps `checkout` and `diff` output readable. Revisit if real use needs it.
+- **2026-12-25, checkout does not delete.** The design rule "never changes the user's files" is read strictly: checkout writes the snapshot's files and refuses to overwrite differing files without `--force`; it never removes files the snapshot does not list, it reports them.
